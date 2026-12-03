@@ -888,6 +888,42 @@ public class PdiActionTest {
   }
 
   @Test
+  public void testPopulateVariables_normalizesLowercaseProjectDir() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVariables( singletonVariable( "projectDir", "/projects/demo" ) );
+    VariableSpace varSpace = new Variables();
+
+    action.populateVariables( varSpace );
+
+    assertEquals( "/projects/demo", varSpace.getVariable( "projectDir" ) );
+    assertEquals( "/projects/demo", varSpace.getVariable( "PROJECT_DIR" ) );
+  }
+
+  @Test
+  public void testPopulateVariables_normalizesUppercaseOnlyProjectDir() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVariables( singletonVariable( "PROJECT_DIR", "/projects/demo" ) );
+    VariableSpace varSpace = new Variables();
+
+    action.populateVariables( varSpace );
+
+    assertEquals( "/projects/demo", varSpace.getVariable( "projectDir" ) );
+    assertEquals( "/projects/demo", varSpace.getVariable( "PROJECT_DIR" ) );
+  }
+
+  @Test
+  public void testPopulateVariables_prefersLowercaseProjectDir() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVarArgs( Map.of( "projectDir", "/projects/lower", "PROJECT_DIR", "/projects/upper" ) );
+    VariableSpace varSpace = new Variables();
+
+    action.populateVariables( varSpace );
+
+    assertEquals( "/projects/lower", varSpace.getVariable( "projectDir" ) );
+    assertEquals( "/projects/lower", varSpace.getVariable( "PROJECT_DIR" ) );
+  }
+
+  @Test
   public void testPopulateInputs_trackingMetadataDoesNotLeakIntoVariableSpace() {
     PdiAction action = actionWithLegacyPreference( false );
     action.setVariables( singletonVariable( PdiAction.SCHEDULER_VARIABLE_OVERRIDES_TRACKED, "true" ) );

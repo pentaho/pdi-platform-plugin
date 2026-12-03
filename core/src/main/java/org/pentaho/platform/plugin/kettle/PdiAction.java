@@ -461,7 +461,35 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   }
 
   private boolean isProtectedScheduleVariable( String name ) {
-    return "PROJECT_DIR".equals( name ) || name.startsWith( "Internal." );
+    return "projectDir".equals( name ) || "PROJECT_DIR".equals( name ) || name.startsWith( "Internal." );
+  }
+
+  private void normalizeProjectAliases( VariableSpace varSpace ) {
+    String projectDir = null;
+    if ( varArgs != null && varArgs.get( "projectDir") != null
+      && !varArgs.get( "projectDir").toString().isEmpty() ) {
+      projectDir = varArgs.get( "projectDir").toString();
+    } else if ( varArgs != null && varArgs.get( "PROJECT_DIR") != null
+      && !varArgs.get( "PROJECT_DIR").toString().isEmpty() ) {
+      projectDir = varArgs.get( "PROJECT_DIR").toString();
+    } else if ( variables != null && variables.get( "projectDir") != null
+      && !variables.get( "projectDir").isEmpty() ) {
+      projectDir = variables.get( "projectDir" );
+    } else if ( variables != null && variables.get( "PROJECT_DIR") != null
+      && !variables.get( "PROJECT_DIR").isEmpty() ) {
+      projectDir = variables.get( "PROJECT_DIR" );
+    }
+
+    if ( varArgs != null && varArgs.get( "projectDir") != null
+      && varArgs.get( "PROJECT_DIR") != null
+      && !varArgs.get( "projectDir").toString().equals( varArgs.get( "PROJECT_DIR").toString() ) ) {
+      log.warn( "Conflicting Project aliases. projectDir takes precedence." );
+    }
+
+    if ( projectDir != null ) {
+      varSpace.setVariable( "projectDir", projectDir );
+      varSpace.setVariable( "PROJECT_DIR", projectDir );
+    }
   }
 
   private JobMeta createJobMeta( Repository repository, VariableSpace parent ) throws ActionExecutionException {
@@ -552,10 +580,12 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
       }
       varSpace.setVariable( entry.getKey(), ( entry.getValue() != null ) ? entry.getValue().toString() : null );
     }
+    normalizeProjectAliases( varSpace );
   }
 
   @VisibleForTesting
   void populateVariables( VariableSpace varSpace ) {
+    normalizeProjectAliases( varSpace );
     if ( variables != null ) {
       for ( Map.Entry<String, String> entry : variables.entrySet() ) {
         if ( SCHEDULER_VARIABLE_OVERRIDES_TRACKED.equals( entry.getKey() ) ) {
