@@ -44,6 +44,7 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
 
   private static final String PATH = "path"; //$NON-NLS-1$
   private static final String FILE = "file"; //$NON-NLS-1$
+  private static final String PROJECT_DIR = "projectDir";
 
   private Log log = LogFactory.getLog( ParameterContentGenerator.class );
 
@@ -74,13 +75,19 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
 
     Map<String, String> userParams = new HashMap<>();
     Map<String, String> userVariables = new HashMap<>();
+    Map<String, String> requestValueMap = requestParameterToStringMap( requestParams );
+    String projectDir = requestValueMap.get( PROJECT_DIR );
 
     if ( null != file && file instanceof RepositoryFile repositoryFile ) {
       userParams.putAll( provider.getUserParameters( repositoryFile.getPath() ) );
-      userVariables.putAll( provider.getVariables( repositoryFile.getPath() ) );
+      userVariables.putAll( projectDir == null
+        ? provider.getVariables( repositoryFile.getPath() )
+        : provider.getVariables( repositoryFile.getPath(), projectDir ) );
     } else if ( null != file && file instanceof FileObject fileObject ) {
       userParams.putAll( provider.getUserParameters( fileObject ) );
-      userVariables.putAll( provider.getVariables( fileObject ) );
+      userVariables.putAll( projectDir == null
+        ? provider.getVariables( fileObject )
+        : provider.getVariables( fileObject, projectDir ) );
     } else {
       genLogIdFromSession( PentahoSessionHolder.getSession() );
       warn( "File is null or unexpected object type for file: " + ( file != null ? file.toString() : "null" ) );
@@ -93,8 +100,8 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
       .filter( i -> !userParams.containsKey( i.getKey() ) )
       .collect( Collectors.toMap( Map.Entry::getKey, Map.Entry::getValue ) );
 
-    ParametersBean paramBean = new ParametersBean( userParams, filteredUserVariables, requestParameterToStringMap(
-      requestParams ) );
+    requestValueMap.remove( PROJECT_DIR );
+    ParametersBean paramBean = new ParametersBean( userParams, filteredUserVariables, requestValueMap );
     String response = paramBean.getParametersXmlString();
 
     out.write( response.getBytes( LocaleHelper.getSystemEncoding() ) );

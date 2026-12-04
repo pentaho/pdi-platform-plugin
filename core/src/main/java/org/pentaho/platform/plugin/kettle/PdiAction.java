@@ -120,6 +120,11 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   protected static final String LOG_LEVEL_PROPERTY = "settings/log_level";
   protected static final String SAFE_MODE_PROPERTY = "settings/safe_mode";
   protected static final String GATHER_METRICS_PROPERTY = "settings/gather_metrics";
+  protected static final String PREFER_KETTLE_PROPERTIES_FOR_LEGACY_SCHEDULES_PROPERTY =
+    "settings/prefer_kettle_properties_for_legacy_schedules";
+  protected static final String KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES =
+    "KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES";
+  protected static final String SCHEDULER_VARIABLE_OVERRIDES_TRACKED = "kettleVariablesOverrideTracked";
 
   private MemoryResultSet transformationOutputRows;
 
@@ -407,7 +412,10 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     Properties properties;
 
     try {
-      properties = PentahoSystem.get( ISystemConfig.class ).getConfiguration( PLUGIN_CONFIGURATION_ID ).getProperties();
+      ISystemConfig systemConfig = PentahoSystem.get( ISystemConfig.class );
+      properties = systemConfig == null
+        ? new Properties()
+        : systemConfig.getConfiguration( PLUGIN_CONFIGURATION_ID ).getProperties();
     } catch ( IOException e ) {
       log.error( org.pentaho.platform.plugin.kettle.messages.Messages.getInstance()
         .getErrorString( "PdiAction.ERROR_0011_FAILED_LOADING_CONFIGURATION", PLUGIN_CONFIGURATION_ID ), e );
@@ -435,6 +443,53 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     }
 
     return null;
+  }
+
+  private boolean isOverrideTrackedSchedule() {
+    return "true".equalsIgnoreCase( String.valueOf(
+      varArgs.get( SCHEDULER_VARIABLE_OVERRIDES_TRACKED ) ) );
+  }
+
+  @VisibleForTesting
+  boolean shouldPreferKettlePropertiesForLegacySchedules() {
+    String value = getPropertyAsString( getPluginSettings(),
+      PREFER_KETTLE_PROPERTIES_FOR_LEGACY_SCHEDULES_PROPERTY );
+    if ( value == null ) {
+      value = System.getProperty( KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES );
+    }
+    return "true".equalsIgnoreCase( value ) || "Y".equalsIgnoreCase( value );
+  }
+
+  private boolean isProtectedScheduleVariable( String name ) {
+    return "projectDir".equals( name ) || "PROJECT_DIR".equals( name ) || name.startsWith( "Internal." );
+  }
+
+  private void normalizeProjectAliases( VariableSpace varSpace ) {
+    String projectDir = null;
+    if ( varArgs != null && varArgs.get( "projectDir") != null
+      && !varArgs.get( "projectDir").toString().isEmpty() ) {
+      projectDir = varArgs.get( "projectDir").toString();
+    } else if ( varArgs != null && varArgs.get( "PROJECT_DIR") != null
+      && !varArgs.get( "PROJECT_DIR").toString().isEmpty() ) {
+      projectDir = varArgs.get( "PROJECT_DIR").toString();
+    } else if ( variables != null && variables.get( "projectDir") != null
+      && !variables.get( "projectDir").isEmpty() ) {
+      projectDir = variables.get( "projectDir" );
+    } else if ( variables != null && variables.get( "PROJECT_DIR") != null
+      && !variables.get( "PROJECT_DIR").isEmpty() ) {
+      projectDir = variables.get( "PROJECT_DIR" );
+    }
+
+    if ( varArgs != null && varArgs.get( "projectDir") != null
+      && varArgs.get( "PROJECT_DIR") != null
+      && !varArgs.get( "projectDir").toString().equals( varArgs.get( "PROJECT_DIR").toString() ) ) {
+      log.warn( "Conflicting Project aliases. projectDir takes precedence." );
+    }
+
+    if ( projectDir != null ) {
+      varSpace.setVariable( "projectDir", projectDir );
+      varSpace.setVariable( "PROJECT_DIR", projectDir );
+    }
   }
 
   private JobMeta createJobMeta( Repository repository, VariableSpace parent ) throws ActionExecutionException {
@@ -497,33 +552,45 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     populateVariables( varSpace );
 
     for ( Map.Entry<String, Object> entry : varArgs.entrySet() ) {
+      if ( SCHEDULER_VARIABLE_OVERRIDES_TRACKED.equals( entry.getKey() ) ) {
+        continue;
+      }
       if ( variables != null && variables.containsKey( entry.getKey() ) ) {
-        // Variable declared in the variables map: only override with the root-level value
-        // if it is non-empty (user explicitly set it at schedule time); otherwise keep the
-        // value already in varSpace (from kettle.properties / file context).
         String scheduleValue = ( entry.getValue() != null ) ? entry.getValue().toString() : "";
-        if ( !scheduleValue.isEmpty() ) {
-          varSpace.setVariable( entry.getKey(), scheduleValue );
-        } else {
-          // Schedule value is empty. Only explicitly blank it if there is no existing value
-          // in varSpace (e.g. from kettle.properties). Variables with no environment default
-          // must be set to "" so that ${VAR} references resolve to empty string rather than
-          // remaining as a literal "${VAR}" placeholder.
+        if ( isProtectedScheduleVariable( entry.getKey() ) ) {
+          if ( !scheduleValue.isEmpty() ) {
+            varSpace.setVariable( entry.getKey(), scheduleValue );
+          }
+        } else if ( scheduleValue.isEmpty() ) {
           String existingValue = varSpace.getVariable( entry.getKey() );
           if ( existingValue == null || existingValue.isEmpty() ) {
             varSpace.setVariable( entry.getKey(), "" );
           }
+        } else if ( isOverrideTrackedSchedule() ) {
+          varSpace.setVariable( entry.getKey(), scheduleValue );
+        } else if ( shouldPreferKettlePropertiesForLegacySchedules() ) {
+          String existingValue = varSpace.getVariable( entry.getKey() );
+          if ( existingValue == null || existingValue.isEmpty() ) {
+            varSpace.setVariable( entry.getKey(), scheduleValue );
+          }
+        } else {
+          varSpace.setVariable( entry.getKey(), scheduleValue );
         }
         continue;
       }
       varSpace.setVariable( entry.getKey(), ( entry.getValue() != null ) ? entry.getValue().toString() : null );
     }
+    normalizeProjectAliases( varSpace );
   }
 
   @VisibleForTesting
   void populateVariables( VariableSpace varSpace ) {
+    normalizeProjectAliases( varSpace );
     if ( variables != null ) {
       for ( Map.Entry<String, String> entry : variables.entrySet() ) {
+        if ( SCHEDULER_VARIABLE_OVERRIDES_TRACKED.equals( entry.getKey() ) ) {
+          continue;
+        }
         if ( entry.getValue() != null && !entry.getValue().isEmpty() ) {
           // Non-empty schedule value: always apply it.
           varSpace.setVariable( entry.getKey(), entry.getValue() );
