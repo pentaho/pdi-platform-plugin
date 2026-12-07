@@ -30,6 +30,7 @@ import org.pentaho.util.messages.LocaleHelper;
 
 import java.io.OutputStream;
 import java.net.URLDecoder;
+import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -80,14 +81,10 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
 
     if ( null != file && file instanceof RepositoryFile repositoryFile ) {
       userParams.putAll( provider.getUserParameters( repositoryFile.getPath() ) );
-      userVariables.putAll( projectDir == null
-        ? provider.getVariables( repositoryFile.getPath() )
-        : provider.getVariables( repositoryFile.getPath(), projectDir ) );
+      userVariables.putAll( getVariables( provider, repositoryFile.getPath(), projectDir ) );
     } else if ( null != file && file instanceof FileObject fileObject ) {
       userParams.putAll( provider.getUserParameters( fileObject ) );
-      userVariables.putAll( projectDir == null
-        ? provider.getVariables( fileObject )
-        : provider.getVariables( fileObject, projectDir ) );
+      userVariables.putAll( getVariables( provider, fileObject, projectDir ) );
     } else {
       genLogIdFromSession( PentahoSessionHolder.getSession() );
       warn( "File is null or unexpected object type for file: " + ( file != null ? file.toString() : "null" ) );
@@ -106,6 +103,27 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
 
     out.write( response.getBytes( LocaleHelper.getSystemEncoding() ) );
     out.flush();
+  }
+
+  @SuppressWarnings( "unchecked" )
+  private Map<String, String> getVariables( IPdiContentProvider provider, Object file, String projectDir )
+    throws ReflectiveOperationException {
+    if ( projectDir != null ) {
+      Class<?>[] parameterTypes = file instanceof String
+        ? new Class<?>[] { String.class, String.class }
+        : new Class<?>[] { Object.class, String.class };
+      try {
+        Method method = provider.getClass().getMethod( "getVariables", parameterTypes );
+        return (Map<String, String>) method.invoke( provider, file, projectDir );
+      } catch ( NoSuchMethodException ignored ) {
+        // The provider is from an older platform API. Use its original variable lookup.
+      }
+    }
+
+    if ( file instanceof String ) {
+      return provider.getVariables( (String) file );
+    }
+    return provider.getVariables( file );
   }
 
   @Override
