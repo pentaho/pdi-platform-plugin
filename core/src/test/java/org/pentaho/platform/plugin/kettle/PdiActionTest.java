@@ -863,6 +863,31 @@ public class PdiActionTest {
   }
 
   @Test
+  public void testPopulateInputs_legacyPreferenceUsesKettlePropertiesWithNonEmptyManifest() {
+    PdiAction action = actionWithLegacyPreference( true );
+    action.setVariables( singletonVariable( "VariableTest", "/data/stored" ) );
+    action.setVarArgs( singletonVarArg( "VariableTest", "/data/stored" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/data/current", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
+  public void testPopulateVariables_legacyPreferenceUsesKettlePropertiesWithNonEmptyManifest() {
+    PdiAction action = actionWithLegacyPreference( true );
+    action.setVariables( singletonVariable( "VariableTest", "/data/stored" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateVariables( varSpace );
+
+    assertEquals( "/data/current", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
   public void testPopulateInputs_legacyPreferenceFallsBackToStoredValue() {
     PdiAction action = actionWithLegacyPreference( true );
     action.setVariables( singletonVariable( "VariableTest", "" ) );

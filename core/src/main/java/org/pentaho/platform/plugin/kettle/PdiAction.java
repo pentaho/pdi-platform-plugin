@@ -466,6 +466,16 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     return PROJECT_DIR.equals( name ) || name.startsWith( "Internal." );
   }
 
+  private boolean shouldPreserveExistingVariable( String name, VariableSpace varSpace ) {
+    if ( isProtectedScheduleVariable( name ) || isOverrideTrackedSchedule()
+      || !shouldPreferKettlePropertiesForLegacySchedules() ) {
+      return false;
+    }
+
+    String existingValue = varSpace.getVariable( name );
+    return existingValue != null && !existingValue.isEmpty();
+  }
+
   private JobMeta createJobMeta( Repository repository, VariableSpace parent ) throws ActionExecutionException {
     // TODO: do we need to set a parameter on the job or trans meta called
     // ${pentaho.solutionpath} to mimic the old in-line xml replacement behavior
@@ -542,12 +552,7 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
           }
         } else if ( isOverrideTrackedSchedule() ) {
           varSpace.setVariable( entry.getKey(), scheduleValue );
-        } else if ( shouldPreferKettlePropertiesForLegacySchedules() ) {
-          String existingValue = varSpace.getVariable( entry.getKey() );
-          if ( existingValue == null || existingValue.isEmpty() ) {
-            varSpace.setVariable( entry.getKey(), scheduleValue );
-          }
-        } else {
+        } else if ( !shouldPreserveExistingVariable( entry.getKey(), varSpace ) ) {
           varSpace.setVariable( entry.getKey(), scheduleValue );
         }
         continue;
@@ -564,8 +569,9 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
           continue;
         }
         if ( entry.getValue() != null && !entry.getValue().isEmpty() ) {
-          // Non-empty schedule value: always apply it.
-          varSpace.setVariable( entry.getKey(), entry.getValue() );
+          if ( !shouldPreserveExistingVariable( entry.getKey(), varSpace ) ) {
+            varSpace.setVariable( entry.getKey(), entry.getValue() );
+          }
         } else {
           // Schedule value is empty/null. Only explicitly blank it if varSpace has no existing
           // value (e.g. from kettle.properties). Variables with no environment default must be
