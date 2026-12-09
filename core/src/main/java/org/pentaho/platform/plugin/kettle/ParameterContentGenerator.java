@@ -97,7 +97,9 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
       .filter( i -> !userParams.containsKey( i.getKey() ) )
       .collect( Collectors.toMap( Map.Entry::getKey, Map.Entry::getValue ) );
 
-    requestValueMap.remove( PROJECT_DIR );
+    if ( !userParams.containsKey( PROJECT_DIR ) ) {
+      requestValueMap.remove( PROJECT_DIR );
+    }
     ParametersBean paramBean = new ParametersBean( userParams, filteredUserVariables, requestValueMap );
     String response = paramBean.getParametersXmlString();
 
