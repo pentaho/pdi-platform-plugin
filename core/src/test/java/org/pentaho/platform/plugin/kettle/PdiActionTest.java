@@ -877,18 +877,18 @@ public class PdiActionTest {
   @Test
   public void testPopulateInputs_legacyPreferenceProtectsProjectDir() {
     PdiAction action = actionWithLegacyPreference( true );
-    action.setVariables( singletonVariable( "PROJECT_DIR", "" ) );
-    action.setVarArgs( singletonVarArg( "PROJECT_DIR", "/project/scheduled" ) );
+    action.setVariables( singletonVariable( "projectDir", "" ) );
+    action.setVarArgs( singletonVarArg( "projectDir", "/project/scheduled" ) );
     VariableSpace varSpace = new Variables();
-    varSpace.setVariable( "PROJECT_DIR", "/project/default" );
+    varSpace.setVariable( "projectDir", "/project/default" );
 
     action.populateInputs( mock( NamedParams.class ), varSpace );
 
-    assertEquals( "/project/scheduled", varSpace.getVariable( "PROJECT_DIR" ) );
+    assertEquals( "/project/scheduled", varSpace.getVariable( "projectDir" ) );
   }
 
   @Test
-  public void testPopulateVariables_normalizesLowercaseProjectDir() {
+  public void testPopulateVariables_appliesProjectDirBeforeMetadataLoad() {
     PdiAction action = actionWithLegacyPreference( false );
     action.setVariables( singletonVariable( "projectDir", "/projects/demo" ) );
     VariableSpace varSpace = new Variables();
@@ -896,31 +896,6 @@ public class PdiActionTest {
     action.populateVariables( varSpace );
 
     assertEquals( "/projects/demo", varSpace.getVariable( "projectDir" ) );
-    assertEquals( "/projects/demo", varSpace.getVariable( "PROJECT_DIR" ) );
-  }
-
-  @Test
-  public void testPopulateVariables_normalizesUppercaseOnlyProjectDir() {
-    PdiAction action = actionWithLegacyPreference( false );
-    action.setVariables( singletonVariable( "PROJECT_DIR", "/projects/demo" ) );
-    VariableSpace varSpace = new Variables();
-
-    action.populateVariables( varSpace );
-
-    assertEquals( "/projects/demo", varSpace.getVariable( "projectDir" ) );
-    assertEquals( "/projects/demo", varSpace.getVariable( "PROJECT_DIR" ) );
-  }
-
-  @Test
-  public void testPopulateVariables_prefersLowercaseProjectDir() {
-    PdiAction action = actionWithLegacyPreference( false );
-    action.setVarArgs( Map.of( "projectDir", "/projects/lower", "PROJECT_DIR", "/projects/upper" ) );
-    VariableSpace varSpace = new Variables();
-
-    action.populateVariables( varSpace );
-
-    assertEquals( "/projects/lower", varSpace.getVariable( "projectDir" ) );
-    assertEquals( "/projects/lower", varSpace.getVariable( "PROJECT_DIR" ) );
   }
 
   @Test

@@ -202,6 +202,32 @@ public class ParameterContentGeneratorTest {
   }
 
   @Test
+  public void testCreateContent_ProjectDirLoadsProjectDefaultsWithoutExposingIt() throws Exception {
+    RepositoryFile repositoryFile = mock( RepositoryFile.class );
+    when( repositoryFile.getPath() ).thenReturn( "/path/to/file.ktr" );
+    when( pathParams.getParameter( "file" ) ).thenReturn( repositoryFile );
+    when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) )
+      .thenReturn( new HashMap<String, String>() );
+    Map<String, String> variables = new HashMap<>();
+    variables.put( "VariableTest", "/data/project-first" );
+    when( pdiContentProvider.getVariables( "/path/to/file.ktr", "/projects/demo" ) ).thenReturn( variables );
+    when( requestParams.getParameterNames() ).thenReturn( java.util.List.of( "projectDir" ).iterator() );
+    when( requestParams.hasParameter( "projectDir" ) ).thenReturn( true );
+    when( requestParams.getParameter( "projectDir" ) ).thenReturn( "/projects/demo" );
+
+    Map<String, IParameterProvider> paramProviders = new HashMap<>();
+    paramProviders.put( "path", pathParams );
+    paramProviders.put( IParameterProvider.SCOPE_REQUEST, requestParams );
+    generator.setParameterProviders( paramProviders );
+
+    generator.createContent( outputStream );
+
+    String output = outputStream.toString();
+    assertTrue( getParameterXml( output, "VariableTest" ).contains( "value=\"/data/project-first\"" ) );
+    assertFalse( output.contains( "name=\"projectDir\"" ) );
+  }
+
+  @Test
   public void testParametersBean_EmptyOrNullVariableOmitsDefaultMetadata() throws Exception {
     Map<String, String> variables = new HashMap<>();
     variables.put( "EmptyVariable", "" );
