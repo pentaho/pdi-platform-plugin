@@ -126,7 +126,7 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     "KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES";
   protected static final String SCHEDULER_VARIABLE_OVERRIDES_TRACKED = "kettleVariablesOverrideTracked";
   // Input variable that the PDI Projects plugin reads to enter Project context.
-  private static final String PROJECT_DIRECTORY_VARIABLE = "projectDir";
+  private static final String PROJECT_DIR = "projectDir";
 
   private MemoryResultSet transformationOutputRows;
 
@@ -463,7 +463,7 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   }
 
   private boolean isProtectedScheduleVariable( String name ) {
-    return PROJECT_DIRECTORY_VARIABLE.equals( name ) || name.startsWith( "Internal." );
+    return PROJECT_DIR.equals( name ) || name.startsWith( "Internal." );
   }
 
   private JobMeta createJobMeta( Repository repository, VariableSpace parent ) throws ActionExecutionException {

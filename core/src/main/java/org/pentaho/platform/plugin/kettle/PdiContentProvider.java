@@ -12,9 +12,7 @@
 
 package org.pentaho.platform.plugin.kettle;
 
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 import org.apache.commons.io.FilenameUtils;
@@ -34,7 +32,7 @@ import org.pentaho.platform.engine.core.system.PentahoSystem;
 
 public class PdiContentProvider implements IPdiContentProvider {
 
-  private Log log = LogFactory.getLog( PdiContentProvider.class );
+  private final Log log = LogFactory.getLog( PdiContentProvider.class );
 
   IUnifiedRepository unifiedRepository;
 
@@ -116,7 +114,7 @@ public class PdiContentProvider implements IPdiContentProvider {
   }
 
   @Override
-  public Map<String, String> getVariables( String kettleFilePath ) {
+  public Map<String, String> getVariables( String kettleFilePath, String projectDir ) {
     return new HashMap<>();
   }
 

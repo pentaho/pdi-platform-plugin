@@ -30,6 +30,7 @@ import org.pentaho.util.messages.LocaleHelper;
 
 import java.io.OutputStream;
 import java.net.URLDecoder;
+import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -44,9 +45,9 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
 
   private static final String PATH = "path"; //$NON-NLS-1$
   private static final String FILE = "file"; //$NON-NLS-1$
-  private static final String PROJECT_DIRECTORY_PARAMETER = "projectDir";
+  private static final String PROJECT_DIR = "projectDir";
 
-  private Log log = LogFactory.getLog( ParameterContentGenerator.class );
+  private final transient Log log = LogFactory.getLog( ParameterContentGenerator.class );
 
   @Override
   public void createContent( OutputStream out ) throws Exception {
@@ -76,18 +77,14 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
     Map<String, String> userParams = new HashMap<>();
     Map<String, String> userVariables = new HashMap<>();
     Map<String, String> requestValueMap = requestParameterToStringMap( requestParams );
-    String projectDir = requestValueMap.get( PROJECT_DIRECTORY_PARAMETER );
+    String projectDirValue = requestValueMap.get( PROJECT_DIR );
 
     if ( null != file && file instanceof RepositoryFile repositoryFile ) {
       userParams.putAll( provider.getUserParameters( repositoryFile.getPath() ) );
-      userVariables.putAll( projectDir == null
-        ? provider.getVariables( repositoryFile.getPath() )
-        : provider.getVariables( repositoryFile.getPath(), projectDir ) );
+      userVariables.putAll( provider.getVariables( repositoryFile.getPath(), projectDirValue ) );
     } else if ( null != file && file instanceof FileObject fileObject ) {
       userParams.putAll( provider.getUserParameters( fileObject ) );
-      userVariables.putAll( projectDir == null
-        ? provider.getVariables( fileObject )
-        : provider.getVariables( fileObject, projectDir ) );
+      userVariables.putAll( provider.getVariables( fileObject, projectDirValue ) );
     } else {
       genLogIdFromSession( PentahoSessionHolder.getSession() );
       warn( "File is null or unexpected object type for file: " + ( file != null ? file.toString() : "null" ) );
@@ -100,7 +97,7 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
       .filter( i -> !userParams.containsKey( i.getKey() ) )
       .collect( Collectors.toMap( Map.Entry::getKey, Map.Entry::getValue ) );
 
-    requestValueMap.remove( PROJECT_DIRECTORY_PARAMETER );
+    requestValueMap.remove( PROJECT_DIR );
     ParametersBean paramBean = new ParametersBean( userParams, filteredUserVariables, requestValueMap );
     String response = paramBean.getParametersXmlString();
 
@@ -120,10 +117,7 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
 
   protected String idTopath( String id ) {
     String path = id.replace( ":", "/" );
-    if ( path != null && path.length() > 0 && path.charAt( 0 ) != '/' ) {
-      path = "/" + path;
-    }
-    return path;
+    return path.isEmpty() ? path : Paths.get( "/" ).resolve( path ).toString().replace( '\\', '/' );
   }
 
   private Map<String, String> requestParameterToStringMap( IParameterProvider requestParams ) {
