@@ -803,4 +803,235 @@ public class PdiActionTest {
     // undeclared: always applies from varArgs
     assertEquals( "undeclaredVal", varSpace.getVariable( "undeclared" ) );
   }
+
+  @Test
+  public void testPopulateInputs_trackedEmptyVariableUsesKettleProperties() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVariables( singletonVariable( "VariableTest", "" ) );
+    Map<String, Object> varArgs = new HashMap<>();
+    varArgs.put( "VariableTest", "" );
+    varArgs.put( PdiAction.SCHEDULER_VARIABLE_OVERRIDES_TRACKED, "true" );
+    action.setVarArgs( varArgs );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/data/current", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
+  public void testPopulateInputs_trackedExplicitOverrideWinsWithLegacyPreference() {
+    PdiAction action = actionWithLegacyPreference( true );
+    action.setVariables( singletonVariable( "VariableTest", "" ) );
+    Map<String, Object> varArgs = new HashMap<>();
+    varArgs.put( "VariableTest", "/data/custom" );
+    varArgs.put( PdiAction.SCHEDULER_VARIABLE_OVERRIDES_TRACKED, "true" );
+    action.setVarArgs( varArgs );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/data/custom", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
+  public void testPopulateInputs_legacyScheduleUsesStoredValueByDefault() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVariables( singletonVariable( "VariableTest", "" ) );
+    action.setVarArgs( singletonVarArg( "VariableTest", "/data/stored" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/data/stored", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
+  public void testPopulateInputs_legacyPreferenceUsesKettlePropertiesWhenPresent() {
+    PdiAction action = actionWithLegacyPreference( true );
+    action.setVariables( singletonVariable( "VariableTest", "" ) );
+    action.setVarArgs( singletonVarArg( "VariableTest", "/data/stored" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/data/current", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
+  public void testPopulateInputs_legacyPreferenceUsesKettlePropertiesWithNonEmptyManifest() {
+    PdiAction action = actionWithLegacyPreference( true );
+    action.setVariables( singletonVariable( "VariableTest", "/data/stored" ) );
+    action.setVarArgs( singletonVarArg( "VariableTest", "/data/stored" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/data/current", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
+  public void testPopulateVariables_legacyPreferenceUsesKettlePropertiesWithNonEmptyManifest() {
+    PdiAction action = actionWithLegacyPreference( true );
+    action.setVariables( singletonVariable( "VariableTest", "/data/stored" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateVariables( varSpace );
+
+    assertEquals( "/data/current", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
+  public void testPopulateInputs_legacyPreferenceFallsBackToStoredValue() {
+    PdiAction action = actionWithLegacyPreference( true );
+    action.setVariables( singletonVariable( "VariableTest", "" ) );
+    action.setVarArgs( singletonVarArg( "VariableTest", "/data/stored" ) );
+    VariableSpace varSpace = new Variables();
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/data/stored", varSpace.getVariable( "VariableTest" ) );
+  }
+
+  @Test
+  public void testPopulateVariables_appliesUserSetVariableBeforeMetadataLoad() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVariables( singletonVariable( "userSetVar", "/user/value" ) );
+    VariableSpace varSpace = new Variables();
+
+    action.populateVariables( varSpace );
+
+    assertEquals( "/user/value", varSpace.getVariable( "userSetVar" ) );
+  }
+
+  @Test
+  public void testPopulateInputs_appliesUserSetVariableAfterMetadataLoad() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVariables( singletonVariable( "userSetVar", "/user/value" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "userSetVar", "/overridden/by/load" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/user/value", varSpace.getVariable( "userSetVar" ) );
+  }
+
+  @Test
+  public void testPopulateInputs_trackingMetadataDoesNotLeakIntoVariableSpace() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVariables( singletonVariable( PdiAction.SCHEDULER_VARIABLE_OVERRIDES_TRACKED, "true" ) );
+    action.setVarArgs( singletonVarArg( PdiAction.SCHEDULER_VARIABLE_OVERRIDES_TRACKED, "true" ) );
+    VariableSpace varSpace = new Variables();
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertNull( varSpace.getVariable( PdiAction.SCHEDULER_VARIABLE_OVERRIDES_TRACKED ) );
+  }
+
+  @Test
+  public void testPopulateInputs_legacySystemPropertyFallback() {
+    String propertyName = "KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES";
+    String originalValue = System.getProperty( propertyName );
+    try {
+      assertLegacySystemPropertyValue( propertyName, "Y", "/data/current" );
+      assertLegacySystemPropertyValue( propertyName, "true", "/data/current" );
+      assertLegacySystemPropertyValue( propertyName, "N", "/data/stored" );
+    } finally {
+      if ( originalValue == null ) {
+        System.clearProperty( propertyName );
+      } else {
+        System.setProperty( propertyName, originalValue );
+      }
+    }
+  }
+
+  @Test
+  public void testPopulateInputs_settingsXmlOverridesSystemProperty() {
+    String propertyName = "KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES";
+    String originalValue = System.getProperty( propertyName );
+    try {
+      System.setProperty( propertyName, "Y" );
+      PdiAction action = actionWithLegacyPreference( false );
+      action.setVariables( singletonVariable( "VariableTest", "" ) );
+      action.setVarArgs( singletonVarArg( "VariableTest", "/data/stored" ) );
+      VariableSpace varSpace = new Variables();
+      varSpace.setVariable( "VariableTest", "/data/current" );
+
+      action.populateInputs( mock( NamedParams.class ), varSpace );
+
+      assertEquals( "/data/stored", varSpace.getVariable( "VariableTest" ) );
+    } finally {
+      if ( originalValue == null ) {
+        System.clearProperty( propertyName );
+      } else {
+        System.setProperty( propertyName, originalValue );
+      }
+    }
+  }
+
+  @Test
+  public void testPopulateInputs_legacyPreferenceProtectsInternalVariables() {
+    PdiAction action = actionWithLegacyPreference( true );
+    String variableName = "Internal.Job.Filename.Directory";
+    action.setVariables( singletonVariable( variableName, "" ) );
+    action.setVarArgs( singletonVarArg( variableName, "/scheduled/dir" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( variableName, "/kettle/dir" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/scheduled/dir", varSpace.getVariable( variableName ) );
+  }
+
+  @Test
+  public void testPopulateInputs_trackingMetadataSkippedWhenVariablesNull() {
+    PdiAction action = actionWithLegacyPreference( true );
+    action.setVarArgs( singletonVarArg( PdiAction.SCHEDULER_VARIABLE_OVERRIDES_TRACKED, "true" ) );
+    VariableSpace varSpace = new Variables();
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertNull( varSpace.getVariable( PdiAction.SCHEDULER_VARIABLE_OVERRIDES_TRACKED ) );
+  }
+
+  private void assertLegacySystemPropertyValue( String propertyName, String propertyValue, String expected ) {
+    System.setProperty( propertyName, propertyValue );
+    PdiAction action = spy( new PdiAction() );
+    doReturn( new Properties() ).when( action ).getPluginSettings();
+    action.setVariables( singletonVariable( "VariableTest", "" ) );
+    action.setVarArgs( singletonVarArg( "VariableTest", "/data/stored" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "VariableTest", "/data/current" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( expected, varSpace.getVariable( "VariableTest" ) );
+  }
+
+  private PdiAction actionWithLegacyPreference( boolean value ) {
+    PdiAction action = spy( new PdiAction() );
+    Properties properties = new Properties();
+    properties.setProperty( PdiAction.PREFER_KETTLE_PROPERTIES_FOR_LEGACY_SCHEDULES_PROPERTY,
+      Boolean.toString( value ) );
+    doReturn( properties ).when( action ).getPluginSettings();
+    return action;
+  }
+
+  private Map<String, String> singletonVariable( String name, String value ) {
+    Map<String, String> variables = new HashMap<>();
+    variables.put( name, value );
+    return variables;
+  }
+
+  private Map<String, Object> singletonVarArg( String name, Object value ) {
+    Map<String, Object> varArgs = new HashMap<>();
+    varArgs.put( name, value );
+    return varArgs;
+  }
 }

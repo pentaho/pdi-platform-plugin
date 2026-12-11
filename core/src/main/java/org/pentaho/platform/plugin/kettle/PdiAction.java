@@ -120,6 +120,11 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   protected static final String LOG_LEVEL_PROPERTY = "settings/log_level";
   protected static final String SAFE_MODE_PROPERTY = "settings/safe_mode";
   protected static final String GATHER_METRICS_PROPERTY = "settings/gather_metrics";
+  protected static final String PREFER_KETTLE_PROPERTIES_FOR_LEGACY_SCHEDULES_PROPERTY =
+    "settings/prefer_kettle_properties_for_legacy_schedules";
+  protected static final String KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES =
+    "KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES";
+  protected static final String SCHEDULER_VARIABLE_OVERRIDES_TRACKED = "kettleVariablesOverrideTracked";
 
   private MemoryResultSet transformationOutputRows;
 
@@ -407,7 +412,10 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     Properties properties;
 
     try {
-      properties = PentahoSystem.get( ISystemConfig.class ).getConfiguration( PLUGIN_CONFIGURATION_ID ).getProperties();
+      ISystemConfig systemConfig = PentahoSystem.get( ISystemConfig.class );
+      properties = systemConfig == null
+        ? new Properties()
+        : systemConfig.getConfiguration( PLUGIN_CONFIGURATION_ID ).getProperties();
     } catch ( IOException e ) {
       log.error( org.pentaho.platform.plugin.kettle.messages.Messages.getInstance()
         .getErrorString( "PdiAction.ERROR_0011_FAILED_LOADING_CONFIGURATION", PLUGIN_CONFIGURATION_ID ), e );
@@ -435,6 +443,35 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     }
 
     return null;
+  }
+
+  private boolean isOverrideTrackedSchedule() {
+    return "true".equalsIgnoreCase( String.valueOf(
+      varArgs.get( SCHEDULER_VARIABLE_OVERRIDES_TRACKED ) ) );
+  }
+
+  @VisibleForTesting
+  boolean shouldPreferKettlePropertiesForLegacySchedules() {
+    String value = getPropertyAsString( getPluginSettings(),
+      PREFER_KETTLE_PROPERTIES_FOR_LEGACY_SCHEDULES_PROPERTY );
+    if ( value == null ) {
+      value = System.getProperty( KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES );
+    }
+    return "true".equalsIgnoreCase( value ) || "Y".equalsIgnoreCase( value );
+  }
+
+  private boolean isProtectedScheduleVariable( String name ) {
+    return name.startsWith( "Internal." );
+  }
+
+  private boolean shouldPreserveExistingVariable( String name, VariableSpace varSpace ) {
+    if ( isProtectedScheduleVariable( name ) || isOverrideTrackedSchedule()
+      || !shouldPreferKettlePropertiesForLegacySchedules() ) {
+      return false;
+    }
+
+    String existingValue = varSpace.getVariable( name );
+    return existingValue != null && !existingValue.isEmpty();
   }
 
   private JobMeta createJobMeta( Repository repository, VariableSpace parent ) throws ActionExecutionException {
@@ -497,23 +534,12 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     populateVariables( varSpace );
 
     for ( Map.Entry<String, Object> entry : varArgs.entrySet() ) {
+      if ( SCHEDULER_VARIABLE_OVERRIDES_TRACKED.equals( entry.getKey() ) ) {
+        continue;
+      }
       if ( variables != null && variables.containsKey( entry.getKey() ) ) {
-        // Variable declared in the variables map: only override with the root-level value
-        // if it is non-empty (user explicitly set it at schedule time); otherwise keep the
-        // value already in varSpace (from kettle.properties / file context).
         String scheduleValue = ( entry.getValue() != null ) ? entry.getValue().toString() : "";
-        if ( !scheduleValue.isEmpty() ) {
-          varSpace.setVariable( entry.getKey(), scheduleValue );
-        } else {
-          // Schedule value is empty. Only explicitly blank it if there is no existing value
-          // in varSpace (e.g. from kettle.properties). Variables with no environment default
-          // must be set to "" so that ${VAR} references resolve to empty string rather than
-          // remaining as a literal "${VAR}" placeholder.
-          String existingValue = varSpace.getVariable( entry.getKey() );
-          if ( existingValue == null || existingValue.isEmpty() ) {
-            varSpace.setVariable( entry.getKey(), "" );
-          }
-        }
+        applyScheduleVariable( entry.getKey(), scheduleValue, varSpace );
         continue;
       }
       varSpace.setVariable( entry.getKey(), ( entry.getValue() != null ) ? entry.getValue().toString() : null );
@@ -524,19 +550,25 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   void populateVariables( VariableSpace varSpace ) {
     if ( variables != null ) {
       for ( Map.Entry<String, String> entry : variables.entrySet() ) {
-        if ( entry.getValue() != null && !entry.getValue().isEmpty() ) {
-          // Non-empty schedule value: always apply it.
-          varSpace.setVariable( entry.getKey(), entry.getValue() );
-        } else {
-          // Schedule value is empty/null. Only explicitly blank it if varSpace has no existing
-          // value (e.g. from kettle.properties). Variables with no environment default must be
-          // set to "" so that ${VAR} references resolve to empty string rather than remaining
-          // as a literal "${VAR}" placeholder.
-          String existingValue = varSpace.getVariable( entry.getKey() );
-          if ( existingValue == null || existingValue.isEmpty() ) {
-            varSpace.setVariable( entry.getKey(), "" );
-          }
+        if ( SCHEDULER_VARIABLE_OVERRIDES_TRACKED.equals( entry.getKey() ) ) {
+          continue;
         }
+        applyScheduleVariable( entry.getKey(), entry.getValue(), varSpace );
+      }
+    }
+  }
+
+  private void applyScheduleVariable( String name, String scheduleValue, VariableSpace varSpace ) {
+    if ( StringUtils.isNotEmpty( scheduleValue ) ) {
+      if ( !shouldPreserveExistingVariable( name, varSpace ) ) {
+        varSpace.setVariable( name, scheduleValue );
+      }
+    } else if ( !isProtectedScheduleVariable( name ) ) {
+      // Blank the variable only when it has no value yet. A variable that is not set
+      // would stay as a literal "${VAR}" placeholder instead of an empty string.
+      String existingValue = varSpace.getVariable( name );
+      if ( existingValue == null || existingValue.isEmpty() ) {
+        varSpace.setVariable( name, "" );
       }
     }
   }
