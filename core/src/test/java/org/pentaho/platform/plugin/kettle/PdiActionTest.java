@@ -690,6 +690,192 @@ public class PdiActionTest {
   }
 
   @Test
+  public void testSequentialTransformationsDropEngineBarriersWhileRootRemainsActive() throws Exception {
+    assertSequentialChildrenDrainedBeforeRootRelease( true );
+  }
+
+  @Test
+  public void testSequentialJobsDropEngineBarriersWhileRootRemainsActive() throws Exception {
+    assertSequentialChildrenDrainedBeforeRootRelease( false );
+  }
+
+  private void assertSequentialChildrenDrainedBeforeRootRelease( boolean transformations ) throws Exception {
+    ScheduledExecutionMetrics.install();
+    CountDownLatch rootEntered = new CountDownLatch( 1 );
+    CountDownLatch rootFinish = new CountDownLatch( 1 );
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Job root = new Job( null, startJob( "long-lived-owner-" + UUID.randomUUID() ) ) {
+      @Override public void run() {
+        rootEntered.countDown();
+        try {
+          assertTrue( rootFinish.await( 30, TimeUnit.SECONDS ) );
+        } catch ( Throwable e ) {
+          failure.set( e );
+        }
+      }
+    };
+    String rootId = root.getLogChannelId();
+    metricsTestChannels.add( rootId );
+    seedMetrics( rootId );
+    ScheduledExecutionMetrics scope = new ScheduledExecutionMetrics( root, mock( Log.class ) );
+    String unrelated = metricsChannel( LoggingObjectType.TRANS, null );
+    String unrelatedLog = KettleLogStore.getAppender().getBuffer( unrelated, true ).toString();
+    Object unrelatedMetadata = LoggingRegistry.getInstance().getLoggingObject( unrelated );
+    Set<String> owned = new java.util.HashSet<>();
+    owned.add( rootId );
+    root.start();
+    try {
+      assertTrue( rootEntered.await( 10, TimeUnit.SECONDS ) );
+      for ( int i = 0; i < 24; i++ ) {
+        CountDownLatch entered = new CountDownLatch( 1 );
+        CountDownLatch finish = new CountDownLatch( 1 );
+        Runnable lateListener = () -> {
+          entered.countDown();
+          try {
+            assertTrue( finish.await( 10, TimeUnit.SECONDS ) );
+          } catch ( Throwable e ) {
+            failure.set( e );
+          }
+        };
+        String childId;
+        Thread execution;
+        if ( transformations ) {
+          TransMeta meta = new TransMeta();
+          meta.setName( "sequential-trans-" + i + "-" + UUID.randomUUID() );
+          Trans child = new Trans( meta, root );
+          child.setParentJob( root );
+          child.prepareExecution( null );
+          // Certify a multi-level single-threaded chain from its asynchronously drained parent, not root release.
+          Trans parent = child;
+          for ( int depth = 0; depth < 2; depth++ ) {
+            TransMeta synchronousMeta = new TransMeta();
+            synchronousMeta.setName( "synchronous-" + depth + "-" + UUID.randomUUID() );
+            synchronousMeta.setTransformationType( TransMeta.TransformationType.SingleThreaded );
+            Trans synchronous = new Trans( synchronousMeta, parent );
+            synchronous.setParentTrans( parent );
+            synchronous.prepareExecution( null );
+            owned.add( synchronous.getLogChannelId() );
+            metricsTestChannels.add( synchronous.getLogChannelId() );
+            seedMetrics( synchronous.getLogChannelId() );
+            parent = synchronous;
+          }
+          childId = child.getLogChannelId();
+          child.addTransListener( new org.pentaho.di.trans.TransAdapter() {
+            @Override public void transFinished( Trans trans ) {
+              lateListener.run();
+              seedMetrics( trans.getLogChannelId() );
+            }
+          } );
+          execution = new Thread( () -> {
+            try {
+              child.startThreads();
+              child.waitUntilFinished();
+            } catch ( Throwable e ) {
+              failure.set( e );
+            }
+          } );
+        } else {
+          Job child = new Job( null, startJob( "sequential-job-" + i + "-" + UUID.randomUUID() ), root );
+          child.setParentJob( root );
+          scope.jobDelegationStarted( child, new JobExecutionConfiguration() );
+          childId = child.getLogChannelId();
+          child.addJobListener( new org.pentaho.di.job.JobListener() {
+            @Override public void jobStarted( Job job ) { }
+            @Override public void jobFinished( Job job ) {
+              lateListener.run();
+              seedMetrics( job.getLogChannelId() );
+            }
+          } );
+          JobEntryJobRunner runner = new JobEntryJobRunner( child, new Result(), 0, child.getLogChannel() );
+          execution = new Thread( () -> {
+            try {
+              runner.run();
+            } catch ( Throwable e ) {
+              failure.set( e );
+            }
+          } );
+        }
+        owned.add( childId );
+        metricsTestChannels.add( childId );
+        seedMetrics( childId );
+        List<?> tokens;
+        synchronized ( scope ) {
+          tokens = new ArrayList<>( (Set<?>) metricsField( scope, "pending" ) );
+        }
+        assertEquals( transformations ? 3 : 1, tokens.size() );
+        execution.start();
+        try {
+          assertTrue( entered.await( 10, TimeUnit.SECONDS ) );
+          synchronized ( scope ) {
+            assertFalse( ( (Set<?>) metricsField( scope, "completed" ) ).contains( childId ) );
+            assertEquals( tokens.size(), ( (Set<?>) metricsField( scope, "pending" ) ).size() );
+          }
+          assertMetrics( true, owned.toArray( new String[0] ) );
+        } finally {
+          finish.countDown();
+          execution.join( 10000 );
+        }
+        assertFalse( execution.isAlive() );
+        awaitMetricsDrain( scope );
+        synchronized ( scope ) {
+          for ( Object token : tokens ) {
+            assertNull( "Completed listener tokens must not retain an engine closure", metricsField( token, "barrier" ) );
+          }
+          Set<String> completed = new java.util.HashSet<>( owned );
+          completed.remove( rootId );
+          assertEquals( "Only channel IDs survive draining", completed, metricsField( scope, "completed" ) );
+          assertNull( metricsField( scope, "release" ) );
+          assertEquals( false, metricsField( scope, "abandoned" ) );
+        }
+        assertTrue( "Root must remain active across sequential children", root.isAlive() );
+        assertMetrics( true, owned.toArray( new String[0] ) );
+        assertMetrics( true, unrelated );
+      }
+      rootFinish.countDown();
+      root.join( 10000 );
+      assertFalse( root.isAlive() );
+      assertNull( failure.get() );
+      CountDownLatch cleaned = new CountDownLatch( 1 );
+      scope.release( completed -> {
+        new PdiAction().removeExecutionMetrics( rootId, completed );
+        cleaned.countDown();
+      } );
+      assertTrue( cleaned.await( 10, TimeUnit.SECONDS ) );
+      assertMetrics( false, owned.toArray( new String[0] ) );
+      assertMetrics( true, unrelated );
+      assertTrue( unrelatedMetadata == LoggingRegistry.getInstance().getLoggingObject( unrelated ) );
+      assertEquals( unrelatedLog, KettleLogStore.getAppender().getBuffer( unrelated, true ).toString() );
+      for ( String id : owned ) {
+        assertNotNull( LoggingRegistry.getInstance().getLoggingObject( id ) );
+      }
+    } finally {
+      rootFinish.countDown();
+      root.join( 10000 );
+      scope.abandon();
+    }
+  }
+
+  private Object metricsField( Object object, String name ) throws Exception {
+    java.lang.reflect.Field field = object.getClass().getDeclaredField( name );
+    field.setAccessible( true );
+    return field.get( object );
+  }
+
+  private void awaitMetricsDrain( ScheduledExecutionMetrics scope ) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos( 10 );
+    do {
+      synchronized ( scope ) {
+        if ( ( (Set<?>) metricsField( scope, "pending" ) ).isEmpty()
+            && !(Boolean) metricsField( scope, "workerRunning" ) ) {
+          return;
+        }
+      }
+      TimeUnit.MILLISECONDS.sleep( 10 );
+    } while ( System.nanoTime() < deadline );
+    fail( "Completed child engines were not drained before root release" );
+  }
+
+  @Test
   public void testOwnedAsyncTransformationWaitsForLaterListenersAndPreservesUnrelatedRun() throws Exception {
     ScheduledExecutionMetrics.install();
     Job root = new Job( null, startJob( "async-owner-" + UUID.randomUUID() ) );
@@ -940,6 +1126,48 @@ public class PdiActionTest {
 
     assertMetrics( false, root, certifiedEntry, completedStep );
     assertMetrics( true, unknown, unknownStep );
+  }
+
+  @Test
+  public void testInitializationJoinAfterChildDrainStillWaitsForRootRelease() throws Exception {
+    ScheduledExecutionMetrics.install();
+    Trans root = new Trans( new TransMeta() );
+    String rootId = root.getLogChannelId();
+    metricsTestChannels.add( rootId );
+    seedMetrics( rootId );
+    ScheduledExecutionMetrics scope = new ScheduledExecutionMetrics( root, mock( Log.class ) );
+    TransMeta meta = new TransMeta();
+    meta.setName( "drained-before-init-join-" + UUID.randomUUID() );
+    Trans child = new Trans( meta, root );
+    child.setParentTrans( root );
+    child.prepareExecution( null );
+    String childId = child.getLogChannelId();
+    metricsTestChannels.add( childId );
+    seedMetrics( childId );
+    org.pentaho.di.trans.step.StepMetaDataCombi combi = new org.pentaho.di.trans.step.StepMetaDataCombi();
+    combi.step = mock( org.pentaho.di.trans.step.StepInterface.class );
+    doReturn( root ).when( combi.step ).getTrans();
+    org.pentaho.di.trans.step.StepInitThread init =
+      new org.pentaho.di.trans.step.StepInitThread( combi, root.getLogChannel() );
+    try {
+      org.pentaho.di.core.extension.ExtensionPointHandler.callExtensionPoint( root.getLogChannel(),
+        org.pentaho.di.core.extension.KettleExtensionPoint.StepBeforeInitialize.id, init );
+      child.startThreads();
+      child.waitUntilFinished();
+      awaitMetricsDrain( scope );
+      org.pentaho.di.core.extension.ExtensionPointHandler.callExtensionPoint( root.getLogChannel(),
+        org.pentaho.di.core.extension.KettleExtensionPoint.StepAfterInitialize.id, init );
+      synchronized ( scope ) {
+        assertTrue( ( (Set<?>) metricsField( scope, "initializing" ) ).isEmpty() );
+        assertNull( metricsField( scope, "release" ) );
+        assertEquals( false, metricsField( scope, "abandoned" ) );
+      }
+      assertMetrics( true, rootId, childId );
+      scope.release( completed -> new PdiAction().removeExecutionMetrics( rootId, completed ) );
+      assertMetrics( false, rootId, childId );
+    } finally {
+      scope.abandon();
+    }
   }
 
   @Test

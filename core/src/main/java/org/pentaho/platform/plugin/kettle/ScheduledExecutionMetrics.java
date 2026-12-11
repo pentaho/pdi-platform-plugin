@@ -94,12 +94,7 @@ final class ScheduledExecutionMetrics implements DelegationListener {
     if ( job.getDelegationListeners().contains( this ) ) {
       return;
     }
-    Completion completion = reserve( job.getLogChannelId() );
-    if ( completion == null ) {
-      return;
-    }
-    job.addDelegationListener( this );
-    completion.barrier = () -> {
+    Completion completion = reserve( job.getLogChannelId(), () -> {
       // This getter takes the INTERNAL jobListeners monitor (the returned list itself is only a copy).
       // A completion callback alone, Job.isFinished(), and Job.isAlive() on JobEntryJobRunner jobs are not barriers.
       job.getJobListeners();
@@ -108,7 +103,11 @@ final class ScheduledExecutionMetrics implements DelegationListener {
         // Interrupted parallel-entry joins and cancellation can leave branches running after JobFinish.
         abandon();
       }
-    };
+    }, null );
+    if ( completion == null ) {
+      return;
+    }
+    job.addDelegationListener( this );
     job.addJobListener( new JobListener() {
       @Override public void jobStarted( Job started ) {
         // No action.
@@ -124,26 +123,27 @@ final class ScheduledExecutionMetrics implements DelegationListener {
     if ( trans.getDelegationListeners().contains( this ) ) {
       return;
     }
-    Completion completion = reserve( trans.getLogChannelId() );
-    if ( completion == null ) {
-      return;
-    }
-    trans.addDelegationListener( this );
-    if ( trans.getTransMeta().getTransformationType() == TransformationType.SingleThreaded ) {
-      // SingleThreadedTransExecutor runs/disposes synchronously in its owning step and does not fire TransListener.
-      // Its parent's completion, plus every independently running descendant below it, is the barrier.
-      completion.synchronousParent = trans.getParentTrans() != null ? trans.getParentTrans().getLogChannelId()
-        : trans.getParentJob() != null ? trans.getParentJob().getLogChannelId() : null;
-      completion.barrier = () -> { };
-      return;
-    }
-    completion.barrier = () -> {
+    boolean synchronous = trans.getTransMeta().getTransformationType() == TransformationType.SingleThreaded;
+    String synchronousParent = synchronous
+      ? trans.getParentTrans() != null ? trans.getParentTrans().getLogChannelId()
+        : trans.getParentJob() != null ? trans.getParentJob().getLogChannelId() : null
+      : null;
+    Completion completion = reserve( trans.getLogChannelId(), synchronous ? () -> { } : () -> {
       // fireTransFinishedListeners holds this monitor through ALL callbacks and the queue signal. Do not consume
       // waitUntilFinished's queue a second time: the engine's own waiter may already have consumed its only signal.
       synchronized ( trans.getTransListeners() ) {
         // Acquiring/releasing the dispatch monitor after our callback is the barrier.
       }
-    };
+    }, synchronousParent );
+    if ( completion == null ) {
+      return;
+    }
+    trans.addDelegationListener( this );
+    if ( synchronous ) {
+      // SingleThreadedTransExecutor runs/disposes synchronously in its owning step and does not fire TransListener.
+      // Its parent's completion, plus every independently running descendant below it, is the barrier.
+      return;
+    }
     trans.addTransListener( new TransAdapter() {
       @Override public void transFinished( Trans finished ) {
         finished( completion );
@@ -151,7 +151,7 @@ final class ScheduledExecutionMetrics implements DelegationListener {
     } );
   }
 
-  private synchronized Completion reserve( String id ) {
+  private synchronized Completion reserve( String id, Runnable barrier, String synchronousParent ) {
     if ( abandoned ) {
       return null;
     }
@@ -161,7 +161,8 @@ final class ScheduledExecutionMetrics implements DelegationListener {
       return null;
     }
     trackedCount++;
-    Completion completion = new Completion( id );
+    // Publish a fully initialized token: another child's drain can certify synchronous children immediately.
+    Completion completion = new Completion( id, barrier, synchronousParent );
     // Completion tokens are per ENGINE, not per channel: JobEntryTrans reuses its job-entry channel across runs.
     pending.add( completion );
     return completion;
@@ -201,12 +202,13 @@ final class ScheduledExecutionMetrics implements DelegationListener {
 
   private void schedule() {
     certifySynchronousChildren();
-    if ( release == null || abandoned || workerRunning
+    if ( abandoned || workerRunning
         || pending.stream().noneMatch( completion -> completion.called ) ) {
       return;
     }
-    // At most one short-lived observer per released owner, no polling/TTL, global owner map, permanent waiting
-    // thread, or unbounded executor queue. A blocked finish listener blocks only its OWN cleanup, not another run.
+    // Drain completed engines even while the root is active; only registry deletion waits for release.
+    // At most one short-lived observer per owner, no polling/TTL, global owner map, permanent waiting thread,
+    // or unbounded executor queue. A blocked finish listener blocks only its OWN cleanup, not another run.
     workerRunning = true;
     Thread worker = new Thread( this::drain, "PdiAction metrics release " + rootId );
     worker.setDaemon( true );
@@ -227,9 +229,7 @@ final class ScheduledExecutionMetrics implements DelegationListener {
             }
           }
           if ( ready.isEmpty() ) {
-            if ( pending.isEmpty() && initializing.isEmpty() ) {
-              dispose();
-            }
+            dispose();
             return;
           }
         }
@@ -237,6 +237,8 @@ final class ScheduledExecutionMetrics implements DelegationListener {
           // Never hold the owner lock while taking an engine listener monitor: callbacks take these in reverse order.
           completion.barrier.run();
           synchronized ( this ) {
+            // Engine listeners can retain the token after draining; never leave its engine-capturing closure there.
+            completion.barrier = null;
             if ( !abandoned ) {
               pending.remove( completion );
               completed.add( completion.id );
@@ -257,6 +259,9 @@ final class ScheduledExecutionMetrics implements DelegationListener {
   }
 
   private void dispose() {
+    if ( release == null || !pending.isEmpty() || !initializing.isEmpty() ) {
+      return;
+    }
     Consumer<Set<String>> cleanup = release;
     Set<String> channels = new HashSet<>( completed );
     abandon();
@@ -306,10 +311,12 @@ final class ScheduledExecutionMetrics implements DelegationListener {
     private final String id;
     private Runnable barrier;
     private boolean called;
-    private String synchronousParent;
+    private final String synchronousParent;
 
-    Completion( String id ) {
+    Completion( String id, Runnable barrier, String synchronousParent ) {
       this.id = id;
+      this.barrier = barrier;
+      this.synchronousParent = synchronousParent;
     }
   }
 
@@ -374,9 +381,7 @@ final class ScheduledExecutionMetrics implements DelegationListener {
               // Only StepAfterInitialize follows a SUCCESSFUL join. An interrupted init join must retain ownership;
               // the existing engine has no terminal callback for that case, so do not invent a timeout/barrier.
               scope.initializing.remove( init );
-              if ( scope.release != null && scope.pending.isEmpty() && scope.initializing.isEmpty() ) {
-                scope.dispose();
-              }
+              scope.dispose();
             }
           }
         }
