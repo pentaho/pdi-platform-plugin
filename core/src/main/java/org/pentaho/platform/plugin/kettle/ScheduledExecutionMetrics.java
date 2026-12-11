@@ -1,0 +1,386 @@
+/*! ******************************************************************************
+ *
+ * Pentaho
+ *
+ * Copyright (C) 2026 by Pentaho Canada Inc. : http://www.pentaho.com
+ *
+ * Use of this software is governed by the Business Source License included
+ * in the LICENSE.TXT file.
+ *
+ * Change Date: 2030-06-15
+ ******************************************************************************/
+package org.pentaho.platform.plugin.kettle;
+
+import org.apache.commons.logging.Log;
+import org.pentaho.di.core.exception.KettlePluginException;
+import org.pentaho.di.core.extension.ExtensionPointInterface;
+import org.pentaho.di.core.extension.ExtensionPointMap;
+import org.pentaho.di.core.extension.ExtensionPointPluginType;
+import org.pentaho.di.core.extension.KettleExtensionPoint;
+import org.pentaho.di.core.plugins.ClassLoadingPluginInterface;
+import org.pentaho.di.core.plugins.Plugin;
+import org.pentaho.di.core.plugins.PluginRegistry;
+import org.pentaho.di.job.DelegationListener;
+import org.pentaho.di.job.Job;
+import org.pentaho.di.job.JobExecutionConfiguration;
+import org.pentaho.di.job.JobListener;
+import org.pentaho.di.trans.Trans;
+import org.pentaho.di.trans.TransAdapter;
+import org.pentaho.di.trans.TransExecutionConfiguration;
+import org.pentaho.di.trans.TransMeta.TransformationType;
+import org.pentaho.di.trans.step.StepInitThread;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
+import java.util.function.Consumer;
+
+/**
+ * Metrics ownership for one scheduled execution, not a general engine disposal policy.
+ * The global extension plugins are stateless: owners are found through actual engine parents/delegation listeners,
+ * never through LoggingObject metadata, a thread-local, or a static map of executions.
+ */
+final class ScheduledExecutionMetrics implements DelegationListener {
+  // Fail closed rather than replacing the original leak with an unbounded per-execution tracker.
+  private static final int MAX_TRACKED_CHANNELS = 10000;
+  private final Log log;
+  private final String rootId;
+  private final Set<Completion> pending = new HashSet<>();
+  private final Set<String> completed = new HashSet<>();
+  private int trackedCount;
+  private final Set<StepInitThread> initializing = Collections.newSetFromMap( new IdentityHashMap<>() );
+  private Consumer<Set<String>> release;
+  private boolean workerRunning;
+  private boolean abandoned;
+
+  ScheduledExecutionMetrics( Trans root, Log log ) {
+    this.rootId = root.getLogChannelId();
+    this.log = log;
+    root.addDelegationListener( this );
+  }
+
+  ScheduledExecutionMetrics( Job root, Log log ) {
+    this.rootId = root.getLogChannelId();
+    this.log = log;
+    root.addDelegationListener( this );
+  }
+
+  /** Install a fixed number of observers, including after KettleEnvironment.reset(). */
+  static synchronized void install() throws KettlePluginException {
+    ExtensionPointMap.getInstance();
+    for ( KettleExtensionPoint point : new KettleExtensionPoint[] {
+      KettleExtensionPoint.TransformationPrepareExecution, KettleExtensionPoint.JobStart,
+      KettleExtensionPoint.StepBeforeInitialize, KettleExtensionPoint.StepAfterInitialize } ) {
+      String id = "PdiActionMetrics-" + point.id;
+      PluginRegistry registry = PluginRegistry.getInstance();
+      if ( registry.findPluginWithId( ExtensionPointPluginType.class, id ) == null ) {
+        registry.registerPlugin( ExtensionPointPluginType.class, new ObserverPlugin( id, point ) );
+      }
+    }
+  }
+
+  @Override public void jobDelegationStarted( Job job, JobExecutionConfiguration configuration ) {
+    track( job );
+  }
+
+  @Override public void transformationDelegationStarted( Trans trans, TransExecutionConfiguration configuration ) {
+    track( trans );
+  }
+
+  private void track( Job job ) {
+    if ( job.getDelegationListeners().contains( this ) ) {
+      return;
+    }
+    Completion completion = reserve( job.getLogChannelId() );
+    if ( completion == null ) {
+      return;
+    }
+    job.addDelegationListener( this );
+    completion.barrier = () -> {
+      // This getter takes the INTERNAL jobListeners monitor (the returned list itself is only a copy).
+      // A completion callback alone, Job.isFinished(), and Job.isAlive() on JobEntryJobRunner jobs are not barriers.
+      job.getJobListeners();
+      if ( job.isStopped() || job.getErrors() > 0 || ( job.getResult() != null
+          && job.getResult().getNrErrors() > 0 ) ) {
+        // Interrupted parallel-entry joins and cancellation can leave branches running after JobFinish.
+        abandon();
+      }
+    };
+    job.addJobListener( new JobListener() {
+      @Override public void jobStarted( Job started ) {
+        // No action.
+      }
+
+      @Override public void jobFinished( Job finished ) {
+        finished( completion );
+      }
+    } );
+  }
+
+  private void track( Trans trans ) {
+    if ( trans.getDelegationListeners().contains( this ) ) {
+      return;
+    }
+    Completion completion = reserve( trans.getLogChannelId() );
+    if ( completion == null ) {
+      return;
+    }
+    trans.addDelegationListener( this );
+    if ( trans.getTransMeta().getTransformationType() == TransformationType.SingleThreaded ) {
+      // SingleThreadedTransExecutor runs/disposes synchronously in its owning step and does not fire TransListener.
+      // Its parent's completion, plus every independently running descendant below it, is the barrier.
+      completion.synchronousParent = trans.getParentTrans() != null ? trans.getParentTrans().getLogChannelId()
+        : trans.getParentJob() != null ? trans.getParentJob().getLogChannelId() : null;
+      completion.barrier = () -> { };
+      return;
+    }
+    completion.barrier = () -> {
+      // fireTransFinishedListeners holds this monitor through ALL callbacks and the queue signal. Do not consume
+      // waitUntilFinished's queue a second time: the engine's own waiter may already have consumed its only signal.
+      synchronized ( trans.getTransListeners() ) {
+        // Acquiring/releasing the dispatch monitor after our callback is the barrier.
+      }
+    };
+    trans.addTransListener( new TransAdapter() {
+      @Override public void transFinished( Trans finished ) {
+        finished( completion );
+      }
+    } );
+  }
+
+  private synchronized Completion reserve( String id ) {
+    if ( abandoned ) {
+      return null;
+    }
+    if ( trackedCount >= MAX_TRACKED_CHANNELS ) {
+      abandon();
+      log.warn( "Retaining metrics: scheduled execution exceeded the metrics ownership limit" );
+      return null;
+    }
+    trackedCount++;
+    Completion completion = new Completion( id );
+    // Completion tokens are per ENGINE, not per channel: JobEntryTrans reuses its job-entry channel across runs.
+    pending.add( completion );
+    return completion;
+  }
+
+  private synchronized void finished( Completion completion ) {
+    if ( abandoned ) {
+      return;
+    }
+    completion.called = true;
+    schedule();
+  }
+
+  /** Called only after PdiAction has crossed the root's wait barrier and finished using it. */
+  synchronized void release( Consumer<Set<String>> cleanup ) {
+    if ( abandoned ) {
+      return;
+    }
+    release = cleanup;
+    completed.add( rootId );
+    certifySynchronousChildren();
+    if ( pending.isEmpty() && initializing.isEmpty() ) {
+      dispose();
+    } else {
+      schedule();
+    }
+  }
+
+  /** An unsuccessful root wait is not permission to dispose possibly active descendants. */
+  synchronized void abandon() {
+    abandoned = true;
+    release = null;
+    pending.clear();
+    completed.clear();
+    initializing.clear();
+  }
+
+  private void schedule() {
+    certifySynchronousChildren();
+    if ( release == null || abandoned || workerRunning
+        || pending.stream().noneMatch( completion -> completion.called ) ) {
+      return;
+    }
+    // At most one short-lived observer per released owner, no polling/TTL, global owner map, permanent waiting
+    // thread, or unbounded executor queue. A blocked finish listener blocks only its OWN cleanup, not another run.
+    workerRunning = true;
+    Thread worker = new Thread( this::drain, "PdiAction metrics release " + rootId );
+    worker.setDaemon( true );
+    worker.start();
+  }
+
+  private void drain() {
+    try {
+      while ( true ) {
+        List<Completion> ready = new ArrayList<>();
+        synchronized ( this ) {
+          if ( abandoned ) {
+            return;
+          }
+          for ( Completion completion : pending ) {
+            if ( completion.called ) {
+              ready.add( completion );
+            }
+          }
+          if ( ready.isEmpty() ) {
+            if ( pending.isEmpty() && initializing.isEmpty() ) {
+              dispose();
+            }
+            return;
+          }
+        }
+        for ( Completion completion : ready ) {
+          // Never hold the owner lock while taking an engine listener monitor: callbacks take these in reverse order.
+          completion.barrier.run();
+          synchronized ( this ) {
+            if ( !abandoned ) {
+              pending.remove( completion );
+              completed.add( completion.id );
+              certifySynchronousChildren();
+            }
+          }
+        }
+      }
+    } catch ( RuntimeException e ) {
+      log.warn( "Unable to release scheduled execution metrics", e );
+      abandon();
+    } finally {
+      synchronized ( this ) {
+        workerRunning = false;
+        schedule();
+      }
+    }
+  }
+
+  private void dispose() {
+    Consumer<Set<String>> cleanup = release;
+    Set<String> channels = new HashSet<>( completed );
+    abandon();
+    cleanup.accept( channels );
+  }
+
+  private void certifySynchronousChildren() {
+    for ( Completion completion : pending ) {
+      if ( completion.synchronousParent != null && completed.contains( completion.synchronousParent ) ) {
+        completion.called = true;
+      }
+    }
+  }
+
+  private static ScheduledExecutionMetrics owner( Job job ) {
+    if ( job == null ) {
+      return null;
+    }
+    ScheduledExecutionMetrics scope = owner( job.getDelegationListeners() );
+    if ( scope == null ) {
+      scope = owner( job.getParentJob() );
+    }
+    return scope == null ? owner( job.getParentTrans() ) : scope;
+  }
+
+  private static ScheduledExecutionMetrics owner( Trans trans ) {
+    if ( trans == null ) {
+      return null;
+    }
+    ScheduledExecutionMetrics scope = owner( trans.getDelegationListeners() );
+    if ( scope == null ) {
+      scope = owner( trans.getParentTrans() );
+    }
+    return scope == null ? owner( trans.getParentJob() ) : scope;
+  }
+
+  private static ScheduledExecutionMetrics owner( List<DelegationListener> listeners ) {
+    for ( DelegationListener listener : listeners ) {
+      if ( listener instanceof ScheduledExecutionMetrics ) {
+        return (ScheduledExecutionMetrics) listener;
+      }
+    }
+    return null;
+  }
+
+  private static class Completion {
+    private final String id;
+    private Runnable barrier;
+    private boolean called;
+    private String synchronousParent;
+
+    Completion( String id ) {
+      this.id = id;
+    }
+  }
+
+  /** Explicit class loading is necessary: the server plugin need not be visible to Kettle's class loader. */
+  private static class ObserverPlugin extends Plugin implements ClassLoadingPluginInterface {
+    private final ExtensionPointInterface observer;
+
+    ObserverPlugin( String id, KettleExtensionPoint point ) {
+      super( new String[] { id }, ExtensionPointPluginType.class, ExtensionPointInterface.class, "", point.id,
+        "Scheduled execution metrics ownership", null, false, false, Collections.emptyMap(),
+        Collections.emptyList(), null, null );
+      observer = ( channel, object ) -> {
+        try {
+          observe( point, object );
+        } catch ( RuntimeException e ) {
+          ScheduledExecutionMetrics scope = object instanceof Trans ? owner( (Trans) object )
+            : object instanceof Job ? owner( (Job) object )
+            : object instanceof StepInitThread ? owner( ( (StepInitThread) object ).getCombi().step.getTrans() ) : null;
+          if ( scope != null ) {
+            scope.abandon();
+            scope.log.warn( "Retaining metrics: scheduled execution observer failed", e );
+          }
+        }
+      };
+    }
+
+    @Override public <T> T loadClass( Class<T> type ) {
+      return type.cast( observer );
+    }
+
+    @Override public ClassLoader getClassLoader() {
+      return ScheduledExecutionMetrics.class.getClassLoader();
+    }
+  }
+
+  private static void observe( KettleExtensionPoint point, Object object ) {
+    if ( object instanceof Trans ) {
+      Trans trans = (Trans) object;
+      ScheduledExecutionMetrics scope = owner( trans );
+      if ( scope != null ) {
+        scope.track( trans );
+      }
+    } else if ( object instanceof Job ) {
+      Job job = (Job) object;
+      ScheduledExecutionMetrics scope = owner( job );
+      if ( scope != null ) {
+        scope.track( job );
+      }
+    } else if ( object instanceof StepInitThread ) {
+      StepInitThread init = (StepInitThread) object;
+      ScheduledExecutionMetrics scope = owner( init.getCombi().step.getTrans() );
+      if ( scope != null ) {
+        synchronized ( scope ) {
+          if ( !scope.abandoned ) {
+            if ( point == KettleExtensionPoint.StepBeforeInitialize ) {
+              if ( scope.initializing.size() >= MAX_TRACKED_CHANNELS ) {
+                scope.abandon();
+              } else {
+                scope.initializing.add( init );
+              }
+            } else {
+              // Only StepAfterInitialize follows a SUCCESSFUL join. An interrupted init join must retain ownership;
+              // the existing engine has no terminal callback for that case, so do not invent a timeout/barrier.
+              scope.initializing.remove( init );
+              if ( scope.release != null && scope.pending.isEmpty() && scope.initializing.isEmpty() ) {
+                scope.dispose();
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
