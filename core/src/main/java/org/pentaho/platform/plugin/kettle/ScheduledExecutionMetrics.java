@@ -30,11 +30,14 @@ import org.pentaho.di.trans.TransExecutionConfiguration;
 import org.pentaho.di.trans.TransMeta.TransformationType;
 import org.pentaho.di.trans.step.StepInitThread;
 
-import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -50,7 +53,9 @@ final class ScheduledExecutionMetrics implements DelegationListener {
   private final String rootId;
   private final Set<Completion> pending = new HashSet<>();
   private final Set<String> completed = new HashSet<>();
-  private int trackedCount;
+  private final Map<String, Integer> pendingByChannel = new HashMap<>();
+  private final Map<String, Set<Completion>> synchronousChildren = new HashMap<>();
+  private final Deque<Completion> ready = new ArrayDeque<>();
   private final Set<StepInitThread> initializing = Collections.newSetFromMap( new IdentityHashMap<>() );
   private Consumer<Set<String>> release;
   private boolean workerRunning;
@@ -155,24 +160,32 @@ final class ScheduledExecutionMetrics implements DelegationListener {
     if ( abandoned ) {
       return null;
     }
-    if ( trackedCount >= MAX_TRACKED_CHANNELS ) {
+    // Count retained tokens plus distinct certificates, not lifetime engine registrations. A pending engine
+    // reusing a completed channel still needs its own token until its listener barrier has been crossed.
+    if ( pending.size() + completed.size() >= MAX_TRACKED_CHANNELS ) {
       abandon();
       log.warn( "Retaining metrics: scheduled execution exceeded the metrics ownership limit" );
       return null;
     }
-    trackedCount++;
     // Publish a fully initialized token: another child's drain can certify synchronous children immediately.
     Completion completion = new Completion( id, barrier, synchronousParent );
     // Completion tokens are per ENGINE, not per channel: JobEntryTrans reuses its job-entry channel across runs.
     pending.add( completion );
+    pendingByChannel.merge( id, 1, Integer::sum );
+    if ( synchronousParent != null ) {
+      synchronousChildren.computeIfAbsent( synchronousParent, key -> new HashSet<>() ).add( completion );
+      certifySynchronousChildren( synchronousParent );
+      schedule();
+    }
     return completion;
   }
 
   private synchronized void finished( Completion completion ) {
-    if ( abandoned ) {
+    if ( abandoned || !pending.contains( completion ) || completion.called ) {
       return;
     }
     completion.called = true;
+    ready.addLast( completion );
     schedule();
   }
 
@@ -182,8 +195,13 @@ final class ScheduledExecutionMetrics implements DelegationListener {
       return;
     }
     release = cleanup;
+    if ( !completed.contains( rootId ) && pending.size() + completed.size() >= MAX_TRACKED_CHANNELS ) {
+      abandon();
+      log.warn( "Retaining metrics: scheduled execution exceeded the metrics ownership limit" );
+      return;
+    }
     completed.add( rootId );
-    certifySynchronousChildren();
+    certifySynchronousChildren( rootId );
     if ( pending.isEmpty() && initializing.isEmpty() ) {
       dispose();
     } else {
@@ -195,15 +213,19 @@ final class ScheduledExecutionMetrics implements DelegationListener {
   synchronized void abandon() {
     abandoned = true;
     release = null;
+    for ( Completion completion : pending ) {
+      completion.barrier = null;
+    }
     pending.clear();
     completed.clear();
+    pendingByChannel.clear();
+    synchronousChildren.clear();
+    ready.clear();
     initializing.clear();
   }
 
   private void schedule() {
-    certifySynchronousChildren();
-    if ( abandoned || workerRunning
-        || pending.stream().noneMatch( completion -> completion.called ) ) {
+    if ( abandoned || workerRunning || ready.isEmpty() ) {
       return;
     }
     // Drain completed engines even while the root is active; only registry deletion waits for release.
@@ -218,32 +240,40 @@ final class ScheduledExecutionMetrics implements DelegationListener {
   private void drain() {
     try {
       while ( true ) {
-        List<Completion> ready = new ArrayList<>();
+        Completion completion;
+        Runnable barrier;
         synchronized ( this ) {
           if ( abandoned ) {
             return;
           }
-          for ( Completion completion : pending ) {
-            if ( completion.called ) {
-              ready.add( completion );
-            }
-          }
-          if ( ready.isEmpty() ) {
+          completion = ready.pollFirst();
+          if ( completion == null ) {
             dispose();
             return;
           }
+          barrier = completion.barrier;
         }
-        for ( Completion completion : ready ) {
-          // Never hold the owner lock while taking an engine listener monitor: callbacks take these in reverse order.
-          completion.barrier.run();
-          synchronized ( this ) {
-            // Engine listeners can retain the token after draining; never leave its engine-capturing closure there.
-            completion.barrier = null;
-            if ( !abandoned ) {
-              pending.remove( completion );
-              completed.add( completion.id );
-              certifySynchronousChildren();
+        // Never hold the owner lock while taking an engine listener monitor: callbacks take these in reverse order.
+        // Capture under the owner lock: abandon may clear the token while this barrier is in flight.
+        barrier.run();
+        synchronized ( this ) {
+          // Engine listeners can retain the token after draining; never leave its engine-capturing closure there.
+          completion.barrier = null;
+          if ( !abandoned ) {
+            pending.remove( completion );
+            pendingByChannel.compute( completion.id, ( id, count ) -> count == 1 ? null : count - 1 );
+            if ( completion.synchronousParent != null ) {
+              Set<Completion> siblings = synchronousChildren.get( completion.synchronousParent );
+              if ( siblings != null ) {
+                siblings.remove( completion );
+                if ( siblings.isEmpty() ) {
+                  synchronousChildren.remove( completion.synchronousParent );
+                }
+              }
             }
+            // Removing one token and adding at most one certificate cannot increase the retained-state bound.
+            completed.add( completion.id );
+            certifySynchronousChildren( completion.id );
           }
         }
       }
@@ -268,10 +298,18 @@ final class ScheduledExecutionMetrics implements DelegationListener {
     cleanup.accept( channels );
   }
 
-  private void certifySynchronousChildren() {
-    for ( Completion completion : pending ) {
-      if ( completion.synchronousParent != null && completed.contains( completion.synchronousParent ) ) {
-        completion.called = true;
+  private void certifySynchronousChildren( String parentId ) {
+    // A historical certificate is not a barrier for another active engine reusing the same channel.
+    if ( !completed.contains( parentId ) || pendingByChannel.containsKey( parentId ) ) {
+      return;
+    }
+    Set<Completion> children = synchronousChildren.remove( parentId );
+    if ( children != null ) {
+      for ( Completion completion : children ) {
+        if ( !completion.called ) {
+          completion.called = true;
+          ready.addLast( completion );
+        }
       }
     }
   }
