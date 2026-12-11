@@ -333,16 +333,16 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
 
   private void releaseExecutionMetrics( String rootId ) {
     if ( executionMetrics == null ) {
-      removeExecutionMetrics( rootId );
-    } else {
-      executionMetrics.release( completed -> {
-        try {
-          removeExecutionMetrics( rootId, completed );
-        } catch ( Exception e ) {
-          log.warn( "Unable to release scheduled execution metrics", e );
-        }
-      } );
+      // Without observers, the root wait cannot certify initialization writers or descendant completion.
+      return;
     }
+    executionMetrics.release( completed -> {
+      try {
+        removeExecutionMetrics( rootId, completed );
+      } catch ( Exception e ) {
+        log.warn( "Unable to release scheduled execution metrics", e );
+      }
+    } );
   }
 
   @VisibleForTesting
