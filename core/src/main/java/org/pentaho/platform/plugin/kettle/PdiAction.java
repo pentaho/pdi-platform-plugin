@@ -19,9 +19,11 @@ import java.io.InputStream;
 import java.io.IOException;
 import java.text.MessageFormat;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -43,6 +45,10 @@ import org.pentaho.di.core.exception.KettleXMLException;
 import org.pentaho.di.core.logging.KettleLogStore;
 import org.pentaho.di.core.logging.LogLevel;
 import org.pentaho.di.core.logging.LoggingBuffer;
+import org.pentaho.di.core.logging.LoggingObjectInterface;
+import org.pentaho.di.core.logging.LoggingObjectType;
+import org.pentaho.di.core.logging.LoggingRegistry;
+import org.pentaho.di.core.logging.MetricsRegistry;
 import org.pentaho.di.core.parameters.NamedParams;
 import org.pentaho.di.core.parameters.UnknownParamException;
 import org.pentaho.di.core.row.RowMeta;
@@ -179,6 +185,12 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   // flag to indicate the success/failure of this steps
   private boolean transPrepExecutionFailure = false;
 
+  // Owner-release barriers, not the engines' isFinished flags (which precede finish listeners).
+  private boolean transMetricsCleanupSafe;
+  private boolean jobMetricsCleanupSafe;
+  private ScheduledExecutionMetrics executionMetrics;
+  private boolean metricsObserversInstalled;
+
   public void setLogger( Log log ) {
     this.log = log;
   }
@@ -239,6 +251,10 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
 
     // Reset the flag
     transPrepExecutionFailure = false;
+    transMetricsCleanupSafe = false;
+    jobMetricsCleanupSafe = false;
+    executionMetrics = null;
+    metricsObserversInstalled = false;
 
     IAuthorizationPolicy authorizationPolicy =
         PentahoSystem.get( IAuthorizationPolicy.class, PentahoSessionHolder.getSession() );
@@ -256,6 +272,13 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
 
     // initialize environment variables
     KettleSystemListener.environmentInit( PentahoSessionHolder.getSession() );
+    try {
+      ScheduledExecutionMetrics.install();
+      metricsObserversInstalled = true;
+    } catch ( Exception e ) {
+      // Metrics housekeeping must never change execution behavior or cause scheduler retries.
+      log.warn( "Unable to install scheduled execution metrics observers", e );
+    }
 
     pdiUserAppender = KettleLogStore.getAppender();
     Repository repository = connectToRepository();
@@ -274,15 +297,95 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
         executeJob( repository );
       }
     } finally {
-      if ( repository != null ) {
-        if ( log.isDebugEnabled() ) {
-          log.debug( Messages.getInstance().getString( "Kettle.DEBUG_DISCONNECTING" ) );
+      try {
+        if ( repository != null ) {
+          if ( log.isDebugEnabled() ) {
+            log.debug( Messages.getInstance().getString( "Kettle.DEBUG_DISCONNECTING" ) );
+          }
+          repository.disconnect();
         }
-        repository.disconnect();
+      } finally {
+        try {
+          if ( transMetricsCleanupSafe && localTrans != null ) {
+            releaseExecutionMetrics( localTrans.getLogChannelId() );
+          } else if ( jobMetricsCleanupSafe && localJob != null ) {
+            releaseExecutionMetrics( localJob.getLogChannelId() );
+          } else if ( executionMetrics != null ) {
+            executionMetrics.abandon();
+          }
+        } catch ( Exception e ) {
+          log.warn( "Unable to release scheduled execution metrics", e );
+        }
       }
     }
 
     XMLHandlerCache.getInstance().clear();
+  }
+
+  /**
+   * Release only metrics owned by this scheduled action. Log buffers and logging metadata remain available for
+   * getLog/status/result and Carte; this is deliberately not a general engine/history disposal policy.
+   */
+  @VisibleForTesting
+  void removeExecutionMetrics( String rootId ) {
+    removeExecutionMetrics( rootId, java.util.Collections.emptySet() );
+  }
+
+  private void releaseExecutionMetrics( String rootId ) {
+    if ( executionMetrics == null ) {
+      // Without observers, the root wait cannot certify initialization writers or descendant completion.
+      return;
+    }
+    executionMetrics.release( completed -> {
+      try {
+        removeExecutionMetrics( rootId, completed );
+      } catch ( Exception e ) {
+        log.warn( "Unable to release scheduled execution metrics", e );
+      }
+    } );
+  }
+
+  @VisibleForTesting
+  void removeExecutionMetrics( String rootId, Set<String> completed ) {
+    if ( rootId == null ) {
+      return;
+    }
+    LoggingRegistry loggingRegistry = LoggingRegistry.getInstance();
+    Set<String> channels = new HashSet<>( loggingRegistry.getLogChannelChildren( rootId ) );
+    // Actual engine ownership is stronger than logging ancestry. A replaced/purged logging parent must not strand
+    // the channel of an engine whose completion we observed directly.
+    for ( String completedId : completed ) {
+      channels.add( completedId );
+      channels.addAll( loggingRegistry.getLogChannelChildren( completedId ) );
+    }
+    Set<String> removable = new HashSet<>( channels );
+    removable.add( rootId );
+
+    // Unknown engines (e.g. third-party launchers that do not participate in the engine lifecycle) still have no
+    // completion proof. Standard local jobs/transformations are certified by ScheduledExecutionMetrics, including
+    // async mappings; logging metadata alone is NEVER a completion proof.
+    for ( String channel : channels ) {
+      LoggingObjectInterface object = loggingRegistry.getLoggingObject( channel );
+      if ( !rootId.equals( channel ) && !completed.contains( channel ) && object != null
+          && ( object.getObjectType() == LoggingObjectType.JOB
+          || object.getObjectType() == LoggingObjectType.TRANS ) ) {
+        String branchId = channel;
+        LoggingObjectInterface parent = object.getParent();
+        while ( parent != null && !rootId.equals( parent.getLogChannelId() )
+          && !completed.contains( parent.getLogChannelId() ) ) {
+          branchId = parent.getLogChannelId();
+          parent = parent.getParent();
+        }
+        removable.removeAll( loggingRegistry.getLogChannelChildren( branchId ) );
+        removable.remove( branchId );
+      }
+    }
+
+    MetricsRegistry metricsRegistry = MetricsRegistry.getInstance();
+    for ( String channel : removable ) {
+      metricsRegistry.getSnapshotLists().remove( channel );
+      metricsRegistry.getSnapshotMaps().remove( channel );
+    }
   }
 
   protected boolean isPvfs( String path ) {
@@ -609,6 +712,7 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
    */
   protected void executeTransformation( final TransMeta transMeta )
     throws ActionExecutionException {
+    transMetricsCleanupSafe = false;
     localTrans = null;
 
     if ( transMeta != null ) {
@@ -621,6 +725,9 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     }
 
     // OK, we have the transformation, now run it!
+    if ( metricsObserversInstalled ) {
+      executionMetrics = new ScheduledExecutionMetrics( localTrans, log );
+    }
 
     if ( !customizeTrans( localTrans ) ) {
       throw new ActionExecutionException( Messages.getInstance().getErrorString(
@@ -642,6 +749,11 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
       log.error( Messages.getInstance().getErrorString( "Kettle.ERROR_0011_TRANSFORMATION_PREPARATION_FAILED" ), e ); // $NON-NLS-1$
       return;
     }
+
+    // prepareExecution swallows interrupted initialization joins, so even a normal return cannot prove that
+    // initialization writers have exited. Only an empty prepared transformation is provably never started here.
+    // Otherwise retain metrics on pre-start failure as well as on preparation failure.
+    transMetricsCleanupSafe = localTrans.getSteps() != null && localTrans.getSteps().isEmpty();
 
     try {
       if ( log.isDebugEnabled() ) {
@@ -675,6 +787,8 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
       if ( log.isDebugEnabled() ) {
         log.debug( Messages.getInstance().getString( "Kettle.DEBUG_STARTING_TRANSFORMATION" ) );
       }
+      // Starting can fail after some threads have started. Keep metrics unless the subsequent wait succeeds.
+      transMetricsCleanupSafe = false;
       localTrans.startThreads();
     } catch ( Exception e ) {
       throw new ActionExecutionException( Messages.getInstance().getErrorString(
@@ -711,6 +825,8 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
       }
 
       localTrans.waitUntilFinished();
+      // Successful start + wait is the barrier after all finish listeners, including writeMetricsInformation.
+      transMetricsCleanupSafe = true;
       localTrans.cleanup();
     } catch ( Exception e ) {
       int transErrors = localTrans.getErrors();
@@ -973,6 +1089,7 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
    */
   protected void executeJob( final JobMeta jobMeta, final Repository repository )
     throws ActionExecutionException {
+    jobMetricsCleanupSafe = false;
     localJob = null;
 
     if ( jobMeta != null ) {
@@ -988,6 +1105,10 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     }
 
     // OK, we have the job, now run it!
+    if ( metricsObserversInstalled ) {
+      executionMetrics = new ScheduledExecutionMetrics( localJob, log );
+    }
+    jobMetricsCleanupSafe = true;
 
     try {
       if ( log.isDebugEnabled() ) {
@@ -999,6 +1120,7 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
         localJob.setStartJobEntryCopy( startJobEntryCopy );
       }
 
+      jobMetricsCleanupSafe = false;
       localJob.start();
 
     } catch ( Throwable e ) {
@@ -1011,8 +1133,15 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
       log.debug( Messages.getInstance().getString( "Kettle.DEBUG_JOB_RUNNING" ) );
     }
     localJob.waitUntilFinished();
+    // Job.waitUntilFinished polls isAlive (swallowing interrupts), unlike Trans' listener queue. Thread exit
+    // includes finish listeners; an early/failed wait must not authorize disposal merely because isFinished is true.
+    boolean jobThreadExited = !localJob.isAlive();
+    jobMetricsCleanupSafe = false;
     int jobErrors = localJob.getErrors();
     long jobResultErrors = localJob.getResult().getNrErrors();
+    // A canceled job or a failed parallel join can finish its own thread while an entry still runs (and may
+    // launch further children). There is no entry-thread termination token in this engine API: retain on failure.
+    jobMetricsCleanupSafe = jobThreadExited && !localJob.isStopped() && jobErrors == 0 && jobResultErrors == 0;
     if ( ( jobErrors > 0 ) || ( jobResultErrors > 0 ) ) {
       if ( log.isDebugEnabled() ) {
         log.debug( pdiUserAppender.getBuffer().toString() );
