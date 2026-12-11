@@ -114,7 +114,7 @@ public class PdiContentProvider implements IPdiContentProvider {
   }
 
   @Override
-  public Map<String, String> getVariables( String kettleFilePath, String projectDir ) {
+  public Map<String, String> getVariables( String kettleFilePath, Map<String, String> userSetVariables ) {
     return new HashMap<>();
   }
 

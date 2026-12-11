@@ -900,27 +900,26 @@ public class PdiActionTest {
   }
 
   @Test
-  public void testPopulateInputs_legacyPreferenceProtectsProjectDir() {
-    PdiAction action = actionWithLegacyPreference( true );
-    action.setVariables( singletonVariable( "projectDir", "" ) );
-    action.setVarArgs( singletonVarArg( "projectDir", "/project/scheduled" ) );
-    VariableSpace varSpace = new Variables();
-    varSpace.setVariable( "projectDir", "/project/default" );
-
-    action.populateInputs( mock( NamedParams.class ), varSpace );
-
-    assertEquals( "/project/scheduled", varSpace.getVariable( "projectDir" ) );
-  }
-
-  @Test
-  public void testPopulateVariables_appliesProjectDirBeforeMetadataLoad() {
+  public void testPopulateVariables_appliesUserSetVariableBeforeMetadataLoad() {
     PdiAction action = actionWithLegacyPreference( false );
-    action.setVariables( singletonVariable( "projectDir", "/projects/demo" ) );
+    action.setVariables( singletonVariable( "userSetVar", "/user/value" ) );
     VariableSpace varSpace = new Variables();
 
     action.populateVariables( varSpace );
 
-    assertEquals( "/projects/demo", varSpace.getVariable( "projectDir" ) );
+    assertEquals( "/user/value", varSpace.getVariable( "userSetVar" ) );
+  }
+
+  @Test
+  public void testPopulateInputs_appliesUserSetVariableAfterMetadataLoad() {
+    PdiAction action = actionWithLegacyPreference( false );
+    action.setVariables( singletonVariable( "userSetVar", "/user/value" ) );
+    VariableSpace varSpace = new Variables();
+    varSpace.setVariable( "userSetVar", "/overridden/by/load" );
+
+    action.populateInputs( mock( NamedParams.class ), varSpace );
+
+    assertEquals( "/user/value", varSpace.getVariable( "userSetVar" ) );
   }
 
   @Test

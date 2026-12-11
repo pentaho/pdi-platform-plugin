@@ -125,8 +125,6 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   protected static final String KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES =
     "KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES";
   protected static final String SCHEDULER_VARIABLE_OVERRIDES_TRACKED = "kettleVariablesOverrideTracked";
-  // Input variable that the PDI Projects plugin reads to enter Project context.
-  private static final String PROJECT_DIR = "projectDir";
 
   private MemoryResultSet transformationOutputRows;
 
@@ -463,7 +461,7 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   }
 
   private boolean isProtectedScheduleVariable( String name ) {
-    return PROJECT_DIR.equals( name ) || name.startsWith( "Internal." );
+    return name.startsWith( "Internal." );
   }
 
   private boolean shouldPreserveExistingVariable( String name, VariableSpace varSpace ) {
@@ -541,20 +539,7 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
       }
       if ( variables != null && variables.containsKey( entry.getKey() ) ) {
         String scheduleValue = ( entry.getValue() != null ) ? entry.getValue().toString() : "";
-        if ( isProtectedScheduleVariable( entry.getKey() ) ) {
-          if ( !scheduleValue.isEmpty() ) {
-            varSpace.setVariable( entry.getKey(), scheduleValue );
-          }
-        } else if ( scheduleValue.isEmpty() ) {
-          String existingValue = varSpace.getVariable( entry.getKey() );
-          if ( existingValue == null || existingValue.isEmpty() ) {
-            varSpace.setVariable( entry.getKey(), "" );
-          }
-        } else if ( isOverrideTrackedSchedule() ) {
-          varSpace.setVariable( entry.getKey(), scheduleValue );
-        } else if ( !shouldPreserveExistingVariable( entry.getKey(), varSpace ) ) {
-          varSpace.setVariable( entry.getKey(), scheduleValue );
-        }
+        applyScheduleVariable( entry.getKey(), scheduleValue, varSpace );
         continue;
       }
       varSpace.setVariable( entry.getKey(), ( entry.getValue() != null ) ? entry.getValue().toString() : null );
@@ -568,20 +553,22 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
         if ( SCHEDULER_VARIABLE_OVERRIDES_TRACKED.equals( entry.getKey() ) ) {
           continue;
         }
-        if ( entry.getValue() != null && !entry.getValue().isEmpty() ) {
-          if ( !shouldPreserveExistingVariable( entry.getKey(), varSpace ) ) {
-            varSpace.setVariable( entry.getKey(), entry.getValue() );
-          }
-        } else {
-          // Schedule value is empty/null. Only explicitly blank it if varSpace has no existing
-          // value (e.g. from kettle.properties). Variables with no environment default must be
-          // set to "" so that ${VAR} references resolve to empty string rather than remaining
-          // as a literal "${VAR}" placeholder.
-          String existingValue = varSpace.getVariable( entry.getKey() );
-          if ( existingValue == null || existingValue.isEmpty() ) {
-            varSpace.setVariable( entry.getKey(), "" );
-          }
-        }
+        applyScheduleVariable( entry.getKey(), entry.getValue(), varSpace );
+      }
+    }
+  }
+
+  private void applyScheduleVariable( String name, String scheduleValue, VariableSpace varSpace ) {
+    if ( StringUtils.isNotEmpty( scheduleValue ) ) {
+      if ( !shouldPreserveExistingVariable( name, varSpace ) ) {
+        varSpace.setVariable( name, scheduleValue );
+      }
+    } else if ( !isProtectedScheduleVariable( name ) ) {
+      // Blank the variable only when it has no value yet. A variable that is not set
+      // would stay as a literal "${VAR}" placeholder instead of an empty string.
+      String existingValue = varSpace.getVariable( name );
+      if ( existingValue == null || existingValue.isEmpty() ) {
+        varSpace.setVariable( name, "" );
       }
     }
   }
