@@ -1137,7 +1137,6 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     // Job.waitUntilFinished polls isAlive (swallowing interrupts), unlike Trans' listener queue. Thread exit
     // includes finish listeners; an early/failed wait must not authorize disposal merely because isFinished is true.
     boolean jobThreadExited = !localJob.isAlive();
-    jobMetricsCleanupSafe = false;
     int jobErrors = localJob.getErrors();
     long jobResultErrors = localJob.getResult().getNrErrors();
     // A canceled job or a failed parallel join can finish its own thread while an entry still runs (and may
