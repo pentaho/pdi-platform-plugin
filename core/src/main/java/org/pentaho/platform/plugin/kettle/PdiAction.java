@@ -352,11 +352,13 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     }
     LoggingRegistry loggingRegistry = LoggingRegistry.getInstance();
     Set<String> channels = new HashSet<>( loggingRegistry.getLogChannelChildren( rootId ) );
+    channels.add( rootId );
     // Actual engine ownership is stronger than logging ancestry. A replaced/purged logging parent must not strand
     // the channel of an engine whose completion we observed directly.
     for ( String completedId : completed ) {
-      channels.add( completedId );
-      channels.addAll( loggingRegistry.getLogChannelChildren( completedId ) );
+      if ( channels.add( completedId ) ) {
+        channels.addAll( loggingRegistry.getLogChannelChildren( completedId ) );
+      }
     }
     Set<String> removable = new HashSet<>( channels );
     removable.add( rootId );
