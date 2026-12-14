@@ -556,6 +556,77 @@ public class PdiActionTest {
   }
 
   @Test
+  public void testCompletedEngineChainUsesOnlyRootDescendantLookup() {
+    String root = metricsChannel( LoggingObjectType.JOB, null );
+    String child = metricsChannel( LoggingObjectType.JOB, root );
+    String grandchild = metricsChannel( LoggingObjectType.TRANS, child );
+    String step = metricsChannel( LoggingObjectType.STEP, grandchild );
+    String unrelated = metricsChannel( LoggingObjectType.TRANS, null );
+    LoggingRegistry registry = spy( LoggingRegistry.getInstance() );
+
+    try ( org.mockito.MockedStatic<LoggingRegistry> logging =
+            org.mockito.Mockito.mockStatic( LoggingRegistry.class ) ) {
+      logging.when( LoggingRegistry::getInstance ).thenReturn( registry );
+
+      new PdiAction().removeExecutionMetrics( root,
+        new java.util.HashSet<>( Arrays.asList( root, child, grandchild ) ) );
+
+      verify( registry ).getLogChannelChildren( root );
+      verify( registry, org.mockito.Mockito.never() ).getLogChannelChildren( child );
+      verify( registry, org.mockito.Mockito.never() ).getLogChannelChildren( grandchild );
+      assertMetrics( false, root, child, grandchild, step );
+      assertMetrics( true, unrelated );
+    }
+  }
+
+  @Test
+  public void testDisconnectedCompletedEngineStillReleasesItsDescendantMetrics() {
+    String root = metricsChannel( LoggingObjectType.JOB, null );
+    String rootChild = metricsChannel( LoggingObjectType.JOBENTRY, root );
+    String disconnected = metricsChannel( LoggingObjectType.TRANS, null );
+    String step = metricsChannel( LoggingObjectType.STEP, disconnected );
+    String detail = metricsChannel( LoggingObjectType.GENERAL, step );
+    String unrelated = metricsChannel( LoggingObjectType.TRANS, null );
+    LoggingRegistry registry = spy( LoggingRegistry.getInstance() );
+
+    try ( org.mockito.MockedStatic<LoggingRegistry> logging =
+            org.mockito.Mockito.mockStatic( LoggingRegistry.class ) ) {
+      logging.when( LoggingRegistry::getInstance ).thenReturn( registry );
+
+      new PdiAction().removeExecutionMetrics( root,
+        new java.util.HashSet<>( Arrays.asList( root, disconnected ) ) );
+
+      verify( registry ).getLogChannelChildren( root );
+      verify( registry ).getLogChannelChildren( disconnected );
+      assertMetrics( false, root, rootChild, disconnected, step, detail );
+      assertMetrics( true, unrelated );
+    }
+  }
+
+  @Test
+  public void testCompletedRootIsNotExpandedAgainWhenDescendantsExcludeRoot() {
+    String root = metricsChannel( LoggingObjectType.JOB, null );
+    String child = metricsChannel( LoggingObjectType.TRANS, root );
+    String step = metricsChannel( LoggingObjectType.STEP, child );
+    String unrelated = metricsChannel( LoggingObjectType.TRANS, null );
+    LoggingRegistry registry = spy( LoggingRegistry.getInstance() );
+    doReturn( Arrays.asList( child, step ) ).when( registry ).getLogChannelChildren( root );
+
+    try ( org.mockito.MockedStatic<LoggingRegistry> logging =
+            org.mockito.Mockito.mockStatic( LoggingRegistry.class ) ) {
+      logging.when( LoggingRegistry::getInstance ).thenReturn( registry );
+
+      new PdiAction().removeExecutionMetrics( root,
+        new java.util.HashSet<>( Arrays.asList( root, child ) ) );
+
+      verify( registry ).getLogChannelChildren( root );
+      verify( registry, org.mockito.Mockito.never() ).getLogChannelChildren( child );
+      assertMetrics( false, root, child, step );
+      assertMetrics( true, unrelated );
+    }
+  }
+
+  @Test
   public void testMissingLoggingMetadataStillReleasesRootMetrics() {
     String root = metricsChannel( LoggingObjectType.TRANS, null );
     LoggingRegistry.getInstance().removeIncludingChildren( root );
