@@ -83,6 +83,7 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -94,6 +95,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.doNothing;
@@ -193,7 +195,7 @@ public class PdiActionTest {
 
     assertMetrics( false, root, child, grandchild );
     assertMetrics( true, unrelated );
-    assertTrue( metadata == LoggingRegistry.getInstance().getLoggingObject( child ) );
+    assertSame( metadata, LoggingRegistry.getInstance().getLoggingObject( child ) );
     assertEquals( logText, KettleLogStore.getAppender().getBuffer( root, true ).toString() );
     assertTrue( action.getLog().contains( root ) );
     assertEquals( "Finished", action.getStatus() );
@@ -227,6 +229,9 @@ public class PdiActionTest {
     String unrelated = metricsChannel( LoggingObjectType.TRANS, null );
     Object rootSnapshots = MetricsRegistry.getInstance().getSnapshotLists().get( root );
     Object stepSnapshots = MetricsRegistry.getInstance().getSnapshotLists().get( step );
+    AtomicReference<Object> observedRootSnapshots = new AtomicReference<>();
+    AtomicReference<Object> observedStepSnapshots = new AtomicReference<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
     CountDownLatch entered = new CountDownLatch( 1 );
     CountDownLatch finish = new CountDownLatch( 1 );
     org.pentaho.di.trans.step.StepMetaDataCombi combi = new org.pentaho.di.trans.step.StepMetaDataCombi();
@@ -235,12 +240,19 @@ public class PdiActionTest {
     doReturn( mock( org.pentaho.di.core.logging.LogChannelInterface.class ) ).when( combi.step ).getLogChannel();
     doAnswer( invocation -> {
       entered.countDown();
-      assertTrue( finish.await( 30, TimeUnit.SECONDS ) );
-      assertTrue( rootSnapshots == MetricsRegistry.getInstance().getSnapshotLists().get( root ) );
-      assertTrue( stepSnapshots == MetricsRegistry.getInstance().getSnapshotLists().get( step ) );
-      seedMetrics( root );
-      seedMetrics( step );
-      return true;
+      try {
+        if ( !finish.await( 30, TimeUnit.SECONDS ) ) {
+          throw new IllegalStateException( "Initializer was not released" );
+        }
+        observedRootSnapshots.set( MetricsRegistry.getInstance().getSnapshotLists().get( root ) );
+        observedStepSnapshots.set( MetricsRegistry.getInstance().getSnapshotLists().get( step ) );
+        seedMetrics( root );
+        seedMetrics( step );
+        return true;
+      } catch ( Throwable e ) {
+        failure.set( e );
+        return false;
+      }
     } ).when( combi.step ).init( combi.meta, combi.data );
     org.pentaho.di.trans.step.StepInitThread init =
       new org.pentaho.di.trans.step.StepInitThread( combi, null );
@@ -271,6 +283,9 @@ public class PdiActionTest {
       initializer.join( 30000 );
     }
     assertFalse( initializer.isAlive() );
+    assertNull( "Initializer failure must reach the test thread", failure.get() );
+    assertSame( rootSnapshots, observedRootSnapshots.get() );
+    assertSame( stepSnapshots, observedStepSnapshots.get() );
     assertTrue( "Initializer must retain and write its original metrics containers", init.isOk() );
     assertEquals( 2, MetricsRegistry.getInstance().getSnapshotLists().get( root ).size() );
     assertEquals( 2, MetricsRegistry.getInstance().getSnapshotLists().get( step ).size() );
@@ -284,6 +299,7 @@ public class PdiActionTest {
     String step = metricsChannel( LoggingObjectType.JOBENTRY, child );
     String unrelated = metricsChannel( LoggingObjectType.TRANS, null );
     Object childSnapshots = MetricsRegistry.getInstance().getSnapshotLists().get( child );
+    AtomicReference<Object> observedChildSnapshots = new AtomicReference<>();
     CountDownLatch entered = new CountDownLatch( 1 );
     CountDownLatch finish = new CountDownLatch( 1 );
     AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -291,8 +307,10 @@ public class PdiActionTest {
       @Override public void run() {
         try {
           entered.countDown();
-          assertTrue( finish.await( 30, TimeUnit.SECONDS ) );
-          assertTrue( childSnapshots == MetricsRegistry.getInstance().getSnapshotLists().get( child ) );
+          if ( !finish.await( 30, TimeUnit.SECONDS ) ) {
+            throw new IllegalStateException( "Child job was not released" );
+          }
+          observedChildSnapshots.set( MetricsRegistry.getInstance().getSnapshotLists().get( child ) );
           seedMetrics( child );
           seedMetrics( step );
         } catch ( Throwable e ) {
@@ -324,6 +342,7 @@ public class PdiActionTest {
     }
     assertFalse( activeChild.isAlive() );
     assertNull( failure.get() );
+    assertSame( childSnapshots, observedChildSnapshots.get() );
     assertEquals( 2, MetricsRegistry.getInstance().getSnapshotLists().get( child ).size() );
     assertEquals( 2, MetricsRegistry.getInstance().getSnapshotLists().get( step ).size() );
   }
@@ -455,7 +474,9 @@ public class PdiActionTest {
       }
       @Override public String getLogChannelId() { return root; }
       @Override public Result getResult() { return new Result(); }
-      @Override public void waitUntilFinished() { }
+      @Override public void waitUntilFinished() {
+        // Model an early wait return while the job thread is still blocked on release.
+      }
     };
     PdiAction action = metricsJobAction( job );
     try {
@@ -756,7 +777,9 @@ public class PdiActionTest {
       @Override public void run() {
         rootEntered.countDown();
         try {
-          assertTrue( rootFinish.await( 30, TimeUnit.SECONDS ) );
+          if ( !rootFinish.await( 30, TimeUnit.SECONDS ) ) {
+            throw new IllegalStateException( "Root job was not released" );
+          }
         } catch ( Throwable e ) {
           failure.set( e );
         }
@@ -828,7 +851,9 @@ public class PdiActionTest {
           scope.jobDelegationStarted( child, new JobExecutionConfiguration() );
           childId = child.getLogChannelId();
           child.addJobListener( new org.pentaho.di.job.JobListener() {
-            @Override public void jobStarted( Job job ) { }
+            @Override public void jobStarted( Job job ) {
+              // Only the finish callback participates in this late-listener barrier.
+            }
             @Override public void jobFinished( Job job ) {
               lateListener.run();
               seedMetrics( job.getLogChannelId() );
@@ -851,6 +876,7 @@ public class PdiActionTest {
           tokens = new ArrayList<>( (Set<?>) metricsField( scope, "pending" ) );
         }
         assertEquals( transformations ? 3 : 1, tokens.size() );
+        FutureTask<Thread> drainWorker = observeMetricsDrain( scope );
         execution.start();
         try {
           assertTrue( entered.await( 10, TimeUnit.SECONDS ) );
@@ -864,7 +890,7 @@ public class PdiActionTest {
           execution.join( 10000 );
         }
         assertFalse( execution.isAlive() );
-        awaitMetricsDrain( scope );
+        awaitMetricsDrain( scope, drainWorker );
         synchronized ( scope ) {
           for ( Object token : tokens ) {
             assertNull( "Completed listener tokens must not retain an engine closure", metricsField( token, "barrier" ) );
@@ -891,7 +917,7 @@ public class PdiActionTest {
       assertTrue( cleaned.await( 10, TimeUnit.SECONDS ) );
       assertMetrics( false, owned.toArray( new String[0] ) );
       assertMetrics( true, unrelated );
-      assertTrue( unrelatedMetadata == LoggingRegistry.getInstance().getLoggingObject( unrelated ) );
+      assertSame( unrelatedMetadata, LoggingRegistry.getInstance().getLoggingObject( unrelated ) );
       assertEquals( unrelatedLog, KettleLogStore.getAppender().getBuffer( unrelated, true ).toString() );
       for ( String id : owned ) {
         assertNotNull( LoggingRegistry.getInstance().getLoggingObject( id ) );
@@ -909,18 +935,33 @@ public class PdiActionTest {
     return field.get( object );
   }
 
-  private void awaitMetricsDrain( ScheduledExecutionMetrics scope ) throws Exception {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos( 10 );
-    do {
-      synchronized ( scope ) {
-        if ( ( (Set<?>) metricsField( scope, "pending" ) ).isEmpty()
-            && !(Boolean) metricsField( scope, "workerRunning" ) ) {
-          return;
-        }
+  private FutureTask<Thread> observeMetricsDrain( ScheduledExecutionMetrics scope ) throws Exception {
+    FutureTask<Thread> worker = new FutureTask<>( Thread::currentThread );
+    synchronized ( scope ) {
+      for ( Object token : (Set<?>) metricsField( scope, "pending" ) ) {
+        java.lang.reflect.Field field = token.getClass().getDeclaredField( "barrier" );
+        field.setAccessible( true );
+        Runnable barrier = (Runnable) field.get( token );
+        assertNotNull( "Pending engine must retain its real completion barrier", barrier );
+        field.set( token, (Runnable) () -> {
+          // Observe the actual daemon without replacing the real engine/listener barrier.
+          worker.run();
+          barrier.run();
+        } );
       }
-      TimeUnit.MILLISECONDS.sleep( 10 );
-    } while ( System.nanoTime() < deadline );
-    fail( "Completed child engines were not drained before root release" );
+    }
+    return worker;
+  }
+
+  private void awaitMetricsDrain( ScheduledExecutionMetrics scope, FutureTask<Thread> worker ) throws Exception {
+    Thread thread = worker.get( 10, TimeUnit.SECONDS );
+    thread.join( 10000 );
+    assertFalse( "Metrics drain worker must exit before root release", thread.isAlive() );
+    synchronized ( scope ) {
+      assertTrue( "Completed child engines must be drained before root release",
+        ( (Set<?>) metricsField( scope, "pending" ) ).isEmpty() );
+      assertEquals( false, metricsField( scope, "workerRunning" ) );
+    }
   }
 
   @Test
@@ -1032,7 +1073,9 @@ public class PdiActionTest {
     CountDownLatch cleaned = new CountDownLatch( 1 );
     AtomicReference<Throwable> failure = new AtomicReference<>();
     child.addJobListener( new org.pentaho.di.job.JobListener() {
-      @Override public void jobStarted( Job job ) { }
+      @Override public void jobStarted( Job job ) {
+        // Only the finish callback models a consumer that outlives the owner's callback.
+      }
       @Override public void jobFinished( Job job ) {
         entered.countDown();
         try {
@@ -1200,9 +1243,10 @@ public class PdiActionTest {
     try {
       org.pentaho.di.core.extension.ExtensionPointHandler.callExtensionPoint( root.getLogChannel(),
         org.pentaho.di.core.extension.KettleExtensionPoint.StepBeforeInitialize.id, init );
+      FutureTask<Thread> drainWorker = observeMetricsDrain( scope );
       child.startThreads();
       child.waitUntilFinished();
-      awaitMetricsDrain( scope );
+      awaitMetricsDrain( scope, drainWorker );
       org.pentaho.di.core.extension.ExtensionPointHandler.callExtensionPoint( root.getLogChannel(),
         org.pentaho.di.core.extension.KettleExtensionPoint.StepAfterInitialize.id, init );
       synchronized ( scope ) {

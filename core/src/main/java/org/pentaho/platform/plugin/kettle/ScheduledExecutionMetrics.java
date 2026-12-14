@@ -129,11 +129,10 @@ final class ScheduledExecutionMetrics implements DelegationListener {
       return;
     }
     boolean synchronous = trans.getTransMeta().getTransformationType() == TransformationType.SingleThreaded;
-    String synchronousParent = synchronous
-      ? trans.getParentTrans() != null ? trans.getParentTrans().getLogChannelId()
-        : trans.getParentJob() != null ? trans.getParentJob().getLogChannelId() : null
-      : null;
-    Completion completion = reserve( trans.getLogChannelId(), synchronous ? () -> { } : () -> {
+    String synchronousParent = synchronous ? parentChannel( trans ) : null;
+    Completion completion = reserve( trans.getLogChannelId(), synchronous ? () -> {
+      // The certified parent has already crossed the synchronous child's completion barrier.
+    } : () -> {
       // fireTransFinishedListeners holds this monitor through ALL callbacks and the queue signal. Do not consume
       // waitUntilFinished's queue a second time: the engine's own waiter may already have consumed its only signal.
       synchronized ( trans.getTransListeners() ) {
@@ -154,6 +153,16 @@ final class ScheduledExecutionMetrics implements DelegationListener {
         finished( completion );
       }
     } );
+  }
+
+  private static String parentChannel( Trans trans ) {
+    if ( trans.getParentTrans() != null ) {
+      return trans.getParentTrans().getLogChannelId();
+    }
+    if ( trans.getParentJob() != null ) {
+      return trans.getParentJob().getLogChannelId();
+    }
+    return null;
   }
 
   private synchronized Completion reserve( String id, Runnable barrier, String synchronousParent ) {
@@ -260,20 +269,7 @@ final class ScheduledExecutionMetrics implements DelegationListener {
           // Engine listeners can retain the token after draining; never leave its engine-capturing closure there.
           completion.barrier = null;
           if ( !abandoned ) {
-            pending.remove( completion );
-            pendingByChannel.compute( completion.id, ( id, count ) -> count == 1 ? null : count - 1 );
-            if ( completion.synchronousParent != null ) {
-              Set<Completion> siblings = synchronousChildren.get( completion.synchronousParent );
-              if ( siblings != null ) {
-                siblings.remove( completion );
-                if ( siblings.isEmpty() ) {
-                  synchronousChildren.remove( completion.synchronousParent );
-                }
-              }
-            }
-            // Removing one token and adding at most one certificate cannot increase the retained-state bound.
-            completed.add( completion.id );
-            certifySynchronousChildren( completion.id );
+            recordCompletion( completion );
           }
         }
       }
@@ -286,6 +282,22 @@ final class ScheduledExecutionMetrics implements DelegationListener {
         schedule();
       }
     }
+  }
+
+  /** Called with the owner lock held, after the engine listener barrier. */
+  private void recordCompletion( Completion completion ) {
+    pending.remove( completion );
+    pendingByChannel.compute( completion.id, ( id, count ) -> count == 1 ? null : count - 1 );
+    Set<Completion> siblings = synchronousChildren.get( completion.synchronousParent );
+    if ( siblings != null ) {
+      siblings.remove( completion );
+      if ( siblings.isEmpty() ) {
+        synchronousChildren.remove( completion.synchronousParent );
+      }
+    }
+    // Removing one token and adding at most one certificate cannot increase the retained-state bound.
+    completed.add( completion.id );
+    certifySynchronousChildren( completion.id );
   }
 
   private void dispose() {
@@ -345,6 +357,37 @@ final class ScheduledExecutionMetrics implements DelegationListener {
     return null;
   }
 
+  private static ScheduledExecutionMetrics owner( Object object ) {
+    if ( object instanceof Trans ) {
+      return owner( (Trans) object );
+    }
+    if ( object instanceof Job ) {
+      return owner( (Job) object );
+    }
+    if ( object instanceof StepInitThread ) {
+      return owner( ( (StepInitThread) object ).getCombi().step.getTrans() );
+    }
+    return null;
+  }
+
+  private synchronized void observeInitialization( KettleExtensionPoint point, StepInitThread init ) {
+    if ( abandoned ) {
+      return;
+    }
+    if ( point == KettleExtensionPoint.StepBeforeInitialize ) {
+      if ( initializing.size() >= MAX_TRACKED_CHANNELS ) {
+        abandon();
+      } else {
+        initializing.add( init );
+      }
+    } else {
+      // The after-initialization hook follows a successful join. An interrupted init join must retain ownership.
+      // The engine has no terminal callback for interrupted joins, so no timeout can safely replace that barrier.
+      initializing.remove( init );
+      dispose();
+    }
+  }
+
   private static class Completion {
     private final String id;
     private Runnable barrier;
@@ -359,6 +402,8 @@ final class ScheduledExecutionMetrics implements DelegationListener {
   }
 
   /** Explicit class loading is necessary: the server plugin need not be visible to Kettle's class loader. */
+  // Plugin identity is inherited metadata; the executable callback must not participate in equality.
+  @SuppressWarnings( "java:S2160" )
   private static class ObserverPlugin extends Plugin implements ClassLoadingPluginInterface {
     private final ExtensionPointInterface observer;
 
@@ -370,9 +415,7 @@ final class ScheduledExecutionMetrics implements DelegationListener {
         try {
           observe( point, object );
         } catch ( RuntimeException e ) {
-          ScheduledExecutionMetrics scope = object instanceof Trans ? owner( (Trans) object )
-            : object instanceof Job ? owner( (Job) object )
-            : object instanceof StepInitThread ? owner( ( (StepInitThread) object ).getCombi().step.getTrans() ) : null;
+          ScheduledExecutionMetrics scope = owner( object );
           if ( scope != null ) {
             scope.abandon();
             scope.log.warn( "Retaining metrics: scheduled execution observer failed", e );
@@ -388,41 +431,18 @@ final class ScheduledExecutionMetrics implements DelegationListener {
     @Override public ClassLoader getClassLoader() {
       return ScheduledExecutionMetrics.class.getClassLoader();
     }
-  }
 
-  private static void observe( KettleExtensionPoint point, Object object ) {
-    if ( object instanceof Trans ) {
-      Trans trans = (Trans) object;
-      ScheduledExecutionMetrics scope = owner( trans );
-      if ( scope != null ) {
-        scope.track( trans );
+    private static void observe( KettleExtensionPoint point, Object object ) {
+      ScheduledExecutionMetrics scope = owner( object );
+      if ( scope == null ) {
+        return;
       }
-    } else if ( object instanceof Job ) {
-      Job job = (Job) object;
-      ScheduledExecutionMetrics scope = owner( job );
-      if ( scope != null ) {
-        scope.track( job );
-      }
-    } else if ( object instanceof StepInitThread ) {
-      StepInitThread init = (StepInitThread) object;
-      ScheduledExecutionMetrics scope = owner( init.getCombi().step.getTrans() );
-      if ( scope != null ) {
-        synchronized ( scope ) {
-          if ( !scope.abandoned ) {
-            if ( point == KettleExtensionPoint.StepBeforeInitialize ) {
-              if ( scope.initializing.size() >= MAX_TRACKED_CHANNELS ) {
-                scope.abandon();
-              } else {
-                scope.initializing.add( init );
-              }
-            } else {
-              // Only StepAfterInitialize follows a SUCCESSFUL join. An interrupted init join must retain ownership;
-              // the existing engine has no terminal callback for that case, so do not invent a timeout/barrier.
-              scope.initializing.remove( init );
-              scope.dispose();
-            }
-          }
-        }
+      if ( object instanceof Trans ) {
+        scope.track( (Trans) object );
+      } else if ( object instanceof Job ) {
+        scope.track( (Job) object );
+      } else if ( object instanceof StepInitThread ) {
+        scope.observeInitialization( point, (StepInitThread) object );
       }
     }
   }
