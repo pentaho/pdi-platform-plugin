@@ -34,6 +34,7 @@ import org.pentaho.commons.connection.memory.MemoryResultSet;
 import org.pentaho.di.ExecutionConfiguration;
 import org.pentaho.di.base.AbstractMeta;
 import org.pentaho.di.connections.vfs.provider.ConnectionFileProvider;
+import org.pentaho.di.core.Const;
 import org.pentaho.di.core.exception.KettleException;
 import org.pentaho.di.core.exception.KettleMissingPluginsException;
 import org.pentaho.di.core.exception.KettleSecurityException;
@@ -461,12 +462,12 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   }
 
   private boolean isProtectedScheduleVariable( String name ) {
-    return name.startsWith( "Internal." );
+    // Kettle sets Internal variables itself and ignores outside values, so never apply them from a schedule.
+    return name.startsWith( Const.INTERNAL_VARIABLE_PREFIX + "." );
   }
 
   private boolean shouldPreserveExistingVariable( String name, VariableSpace varSpace ) {
-    if ( isProtectedScheduleVariable( name ) || isOverrideTrackedSchedule()
-      || !shouldPreferKettlePropertiesForLegacySchedules() ) {
+    if ( isOverrideTrackedSchedule() || !shouldPreferKettlePropertiesForLegacySchedules() ) {
       return false;
     }
 
@@ -534,7 +535,8 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
     populateVariables( varSpace );
 
     for ( Map.Entry<String, Object> entry : varArgs.entrySet() ) {
-      if ( SCHEDULER_VARIABLE_OVERRIDES_TRACKED.equals( entry.getKey() ) ) {
+      String key = entry.getKey();
+      if ( SCHEDULER_VARIABLE_OVERRIDES_TRACKED.equals( key ) || isProtectedScheduleVariable( key ) ) {
         continue;
       }
       if ( variables != null && variables.containsKey( entry.getKey() ) ) {
@@ -559,11 +561,14 @@ public class PdiAction implements IAction, IVarArgsAction, ILoggingAction, RowLi
   }
 
   private void applyScheduleVariable( String name, String scheduleValue, VariableSpace varSpace ) {
+    if ( isProtectedScheduleVariable( name ) ) {
+      return;
+    }
     if ( StringUtils.isNotEmpty( scheduleValue ) ) {
       if ( !shouldPreserveExistingVariable( name, varSpace ) ) {
         varSpace.setVariable( name, scheduleValue );
       }
-    } else if ( !isProtectedScheduleVariable( name ) ) {
+    } else {
       // Blank the variable only when it has no value yet. A variable that is not set
       // would stay as a literal "${VAR}" placeholder instead of an empty string.
       String existingValue = varSpace.getVariable( name );

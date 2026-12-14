@@ -976,7 +976,7 @@ public class PdiActionTest {
   }
 
   @Test
-  public void testPopulateInputs_legacyPreferenceProtectsInternalVariables() {
+  public void testPopulateInputs_scheduleDoesNotOverrideInternalVariables() {
     PdiAction action = actionWithLegacyPreference( true );
     String variableName = "Internal.Job.Filename.Directory";
     action.setVariables( singletonVariable( variableName, "" ) );
@@ -986,7 +986,7 @@ public class PdiActionTest {
 
     action.populateInputs( mock( NamedParams.class ), varSpace );
 
-    assertEquals( "/scheduled/dir", varSpace.getVariable( variableName ) );
+    assertEquals( "/kettle/dir", varSpace.getVariable( variableName ) );
   }
 
   @Test
