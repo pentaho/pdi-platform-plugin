@@ -74,13 +74,15 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
 
     Map<String, String> userParams = new HashMap<>();
     Map<String, String> userVariables = new HashMap<>();
+    // The request values are the variables that the user set. The provider loads the file with them.
+    Map<String, String> requestValueMap = requestParameterToStringMap( requestParams );
 
     if ( null != file && file instanceof RepositoryFile repositoryFile ) {
       userParams.putAll( provider.getUserParameters( repositoryFile.getPath() ) );
-      userVariables.putAll( provider.getVariables( repositoryFile.getPath() ) );
+      userVariables.putAll( provider.getVariables( repositoryFile.getPath(), requestValueMap ) );
     } else if ( null != file && file instanceof FileObject fileObject ) {
       userParams.putAll( provider.getUserParameters( fileObject ) );
-      userVariables.putAll( provider.getVariables( fileObject ) );
+      userVariables.putAll( provider.getVariables( fileObject, requestValueMap ) );
     } else {
       genLogIdFromSession( PentahoSessionHolder.getSession() );
       warn( "File is null or unexpected object type for file: " + ( file != null ? file.toString() : "null" ) );
@@ -93,8 +95,7 @@ public class ParameterContentGenerator extends SimpleContentGenerator {
       .filter( i -> !userParams.containsKey( i.getKey() ) )
       .collect( Collectors.toMap( Map.Entry::getKey, Map.Entry::getValue ) );
 
-    ParametersBean paramBean = new ParametersBean( userParams, filteredUserVariables, requestParameterToStringMap(
-      requestParams ) );
+    ParametersBean paramBean = new ParametersBean( userParams, filteredUserVariables, requestValueMap );
     String response = paramBean.getParametersXmlString();
 
     out.write( response.getBytes( LocaleHelper.getSystemEncoding() ) );

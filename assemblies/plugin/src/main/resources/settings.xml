@@ -61,4 +61,18 @@
 
   <!--log_level>Basic</log_level-->
 
+  <!-- Use the following to prefer current kettle.properties values for PDI
+   schedules created before schedule-variable overrides were tracked.
+   New schedules always use explicit user overrides.
+
+   Possible values:
+     - true: use current kettle.properties values when present
+     - false: use values stored in existing schedules
+
+   If this setting is absent, the KETTLE_SCHEDULE_PREFER_KETTLE_PROPERTIES
+   system property controls the behavior. The default behavior is false.
+   -->
+
+  <!--prefer_kettle_properties_for_legacy_schedules>false</prefer_kettle_properties_for_legacy_schedules-->
+
 </settings>

@@ -147,7 +147,10 @@ public class ParametersBean {
             String value = paramMap.get( e.getKey() );
             element.appendChild( createValue( value, "java.lang.String", value ) );
           } else {
-            element.appendChild( createValue( e.getValue(), "java.lang.String", e.getValue() ) );
+            element.appendChild( createValue( "", "java.lang.String", "" ) );
+            if ( StringUtils.isNotEmpty( e.getValue() ) ) {
+              element.appendChild( createAttribute( "default-value", e.getValue() ) );
+            }
           }
 
           parameters.appendChild( element );
