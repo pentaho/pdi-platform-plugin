@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -54,18 +55,23 @@ public class ScheduledExecutionMetricsTest {
     AtomicInteger barriers = new AtomicInteger();
     AtomicReference<Throwable> failure = new AtomicReference<>();
     AtomicReference<Object> last = new AtomicReference<>();
+    AtomicReference<Set<String>> released = new AtomicReference<>();
     Runnable next = new Runnable() {
       @Override public void run() {
         try {
           if ( barriers.incrementAndGet() < 10050 ) {
             // Pipeline the next engine through the SAME worker, without one thread/sleep per engine.
             Object token = reserve( scope, "job-entry", this, null );
-            assertNotNull( "Reusing a drained ID must not exhaust the ownership limit", token );
+            if ( token == null ) {
+              throw new IllegalStateException( "Reusing a drained ID must not exhaust the ownership limit" );
+            }
             last.set( token );
             finished( scope, token );
           } else {
             lastEntered.countDown();
-            assertTrue( finishLast.await( 30, TimeUnit.SECONDS ) );
+            if ( !finishLast.await( 30, TimeUnit.SECONDS ) ) {
+              throw new IllegalStateException( "Last engine was not released" );
+            }
           }
         } catch ( Throwable e ) {
           failure.set( e );
@@ -85,11 +91,13 @@ public class ScheduledExecutionMetricsTest {
         assertNull( field( scope, "release" ) );
       }
       scope.release( ids -> {
-        assertEquals( new HashSet<>( java.util.Arrays.asList( "root", "job-entry" ) ), ids );
+        released.set( new HashSet<>( ids ) );
         cleaned.countDown();
       } );
       finishLast.countDown();
       assertTrue( cleaned.await( 10, TimeUnit.SECONDS ) );
+      assertNull( "Worker failure must reach the test thread", failure.get() );
+      assertEquals( new HashSet<>( java.util.Arrays.asList( "root", "job-entry" ) ), released.get() );
       assertEquals( 10050, barriers.get() );
       assertNull( field( last.get(), "barrier" ) );
       // Real engines can invoke a retained listener token twice, including after its closure was cleared.
@@ -108,6 +116,7 @@ public class ScheduledExecutionMetricsTest {
     CountingSet tokens = new CountingSet();
     setField( scope, "pending", tokens );
     AtomicInteger barriers = new AtomicInteger();
+    AtomicReference<Set<String>> released = new AtomicReference<>();
     CountDownLatch cleaned = new CountDownLatch( 1 );
     try {
       synchronized ( scope ) {
@@ -120,11 +129,12 @@ public class ScheduledExecutionMetricsTest {
           finished( scope, token ); // Deduplication must cover queued and in-flight tokens.
         }
         scope.release( ids -> {
-          assertEquals( 9001, ids.size() );
+          released.set( new HashSet<>( ids ) );
           cleaned.countDown();
         } );
       }
       assertTrue( cleaned.await( 30, TimeUnit.SECONDS ) );
+      assertEquals( 9001, released.get().size() );
       assertEquals( 9000, barriers.get() );
       assertEquals( "No per-completion/schedule traversal of all pending tokens", 0, tokens.visits );
       assertCleared( scope );
@@ -265,18 +275,24 @@ public class ScheduledExecutionMetricsTest {
     CountDownLatch entered = new CountDownLatch( 1 );
     CountDownLatch finish = new CountDownLatch( 1 );
     CountDownLatch exited = new CountDownLatch( 1 );
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    AtomicReference<Thread> worker = new AtomicReference<>();
+    AtomicInteger children = new AtomicInteger();
     try {
       Object token = reserve( scope, "active", () -> {
+        worker.set( Thread.currentThread() );
         entered.countDown();
         try {
-          assertTrue( finish.await( 30, TimeUnit.SECONDS ) );
-        } catch ( InterruptedException e ) {
-          throw new IllegalStateException( e );
+          if ( !finish.await( 30, TimeUnit.SECONDS ) ) {
+            throw new IllegalStateException( "In-flight barrier was not released" );
+          }
+        } catch ( Throwable e ) {
+          failure.set( e );
         } finally {
           exited.countDown();
         }
       }, null );
-      reserve( scope, "child", () -> fail( "Abandoned child must not run" ), "active" );
+      reserve( scope, "child", children::incrementAndGet, "active" );
       finished( scope, token );
       assertTrue( entered.await( 10, TimeUnit.SECONDS ) );
       scope.abandon();
@@ -285,6 +301,10 @@ public class ScheduledExecutionMetricsTest {
       assertCleared( scope );
       finish.countDown();
       assertTrue( exited.await( 10, TimeUnit.SECONDS ) );
+      worker.get().join( 10000 );
+      assertFalse( "Abandoned worker must exit without restarting", worker.get().isAlive() );
+      assertNull( "Barrier failure must reach the test thread", failure.get() );
+      assertEquals( "Abandoned child must not run", 0, children.get() );
     } finally {
       finish.countDown();
       scope.abandon();
