@@ -164,7 +164,8 @@ public class ParameterContentGeneratorTest {
 
     String clearedVariable = getParameterXml( output, "clearedVar" );
     assertTrue( clearedVariable.contains( "value=\"\"" ) );
-    assertFalse( clearedVariable.contains( "name=\"default-value\"" ) );
+    assertTrue( clearedVariable.contains( "name=\"default-value\"" ) );
+    assertTrue( clearedVariable.contains( "value=\"runtimeDefault\"" ) );
 
     String userParameter = getParameterXml( output, "userParam" );
     assertTrue( userParameter.contains( "value=\"declaredDefault\"" ) );
@@ -245,6 +246,20 @@ public class ParameterContentGeneratorTest {
     String nullVariable = getParameterXml( output, "NullVariable" );
     assertTrue( nullVariable.contains( "value=\"\"" ) );
     assertFalse( nullVariable.contains( "name=\"default-value\"" ) );
+  }
+
+  @Test
+  public void testParametersBean_EmptyVariableOverrideShowsRuntimeDefault() throws Exception {
+    Map<String, String> variables = Map.of( "VariableTest", "/data/current" );
+    Map<String, String> requestValues = Map.of( "VariableTest", "" );
+
+    String output = new ParametersBean( new HashMap<String, String>(), variables, requestValues )
+      .getParametersXmlString();
+
+    String variable = getParameterXml( output, "VariableTest" );
+    assertTrue( variable.contains( "value=\"\"" ) );
+    assertTrue( variable.contains( "name=\"default-value\"" ) );
+    assertTrue( variable.contains( "value=\"/data/current\"" ) );
   }
 
   @Test
