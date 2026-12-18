@@ -37,7 +37,6 @@ import java.util.Map;
 
 import static org.junit.Assert.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -108,7 +107,7 @@ public class ParameterContentGeneratorTest {
     variables.put( "param1", "duplicate" ); // This should be filtered out
 
     when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( "/path/to/file.ktr" ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( "/path/to/file.ktr" ) ).thenReturn( variables );
 
     // Mock empty request parameters
     when( requestParams.getParameterNames() ).thenReturn( new java.util.ArrayList<String>().iterator() );
@@ -136,130 +135,7 @@ public class ParameterContentGeneratorTest {
     assertFalse( output.contains( "duplicate" ) ); // Variable with same name as param should be filtered
 
     verify( pdiContentProvider ).getUserParameters( "/path/to/file.ktr" );
-    verify( pdiContentProvider ).getVariables( eq( "/path/to/file.ktr" ), anyMap() );
-  }
-
-  @Test
-  public void testVariableDefaultsRemainMetadataUnlessExplicitlyOverridden() throws Exception {
-    Map<String, String> userParams = new HashMap<>();
-    userParams.put( "userParam", "declaredDefault" );
-    Map<String, String> variables = new HashMap<>();
-    variables.put( "defaultedVar", "runtimeDefault" );
-    variables.put( "overriddenVar", "runtimeDefault" );
-    variables.put( "clearedVar", "runtimeDefault" );
-    Map<String, String> request = new HashMap<>();
-    request.put( "overriddenVar", "explicitOverride" );
-    request.put( "clearedVar", "" );
-
-    String output = new ParametersBean( userParams, variables, request ).getParametersXmlString();
-
-    String defaultedVariable = getParameterXml( output, "defaultedVar" );
-    assertTrue( defaultedVariable.contains( "value=\"\"" ) );
-    assertTrue( defaultedVariable.contains( "name=\"default-value\"" ) );
-    assertTrue( defaultedVariable.contains( "value=\"runtimeDefault\"" ) );
-
-    String overriddenVariable = getParameterXml( output, "overriddenVar" );
-    assertTrue( overriddenVariable.contains( "value=\"explicitOverride\"" ) );
-    assertFalse( overriddenVariable.contains( "name=\"default-value\"" ) );
-
-    String clearedVariable = getParameterXml( output, "clearedVar" );
-    assertTrue( clearedVariable.contains( "value=\"\"" ) );
-    assertTrue( clearedVariable.contains( "name=\"default-value\"" ) );
-    assertTrue( clearedVariable.contains( "value=\"runtimeDefault\"" ) );
-
-    String userParameter = getParameterXml( output, "userParam" );
-    assertTrue( userParameter.contains( "value=\"declaredDefault\"" ) );
-  }
-
-  private String getParameterXml( String output, String name ) {
-    int nameIndex = output.indexOf( "name=\"" + name + "\"" );
-    int start = output.lastIndexOf( "<parameter ", nameIndex );
-    int end = output.indexOf( "</parameter>", nameIndex );
-    return output.substring( start, end );
-  }
-
-  @Test
-  public void testCreateContent_VariableNotPreFilledInXml() throws Exception {
-    RepositoryFile repositoryFile = mock( RepositoryFile.class );
-    when( repositoryFile.getPath() ).thenReturn( "/path/to/file.ktr" );
-    when( pathParams.getParameter( "file" ) ).thenReturn( repositoryFile );
-    when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) )
-      .thenReturn( new HashMap<String, String>() );
-    Map<String, String> variables = new HashMap<>();
-    variables.put( "VariableTest", "/data/first" );
-    when( pdiContentProvider.getVariables( eq( "/path/to/file.ktr" ), anyMap() ) ).thenReturn( variables );
-    when( requestParams.getParameterNames() ).thenReturn( new java.util.ArrayList<String>().iterator() );
-
-    Map<String, IParameterProvider> paramProviders = new HashMap<>();
-    paramProviders.put( "path", pathParams );
-    paramProviders.put( IParameterProvider.SCOPE_REQUEST, requestParams );
-    generator.setParameterProviders( paramProviders );
-
-    generator.createContent( outputStream );
-
-    String parameter = getParameterXml( outputStream.toString(), "VariableTest" );
-    assertTrue( parameter.contains( "value=\"\"" ) );
-    assertTrue( parameter.contains( "name=\"default-value\"" ) );
-    assertTrue( parameter.contains( "value=\"/data/first\"" ) );
-  }
-
-  @Test
-  public void testCreateContent_PassesRequestValuesAsUserSetVariables() throws Exception {
-    RepositoryFile repositoryFile = mock( RepositoryFile.class );
-    when( repositoryFile.getPath() ).thenReturn( "/path/to/file.ktr" );
-    when( pathParams.getParameter( "file" ) ).thenReturn( repositoryFile );
-    when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) )
-      .thenReturn( new HashMap<String, String>() );
-    Map<String, String> userSetVariables = Map.of( "userSetVar", "/user/value" );
-    Map<String, String> variables = new HashMap<>();
-    variables.put( "VariableTest", "/data/context-first" );
-    when( pdiContentProvider.getVariables( "/path/to/file.ktr", userSetVariables ) ).thenReturn( variables );
-    when( requestParams.getParameterNames() ).thenReturn( java.util.List.of( "userSetVar" ).iterator() );
-    when( requestParams.hasParameter( "userSetVar" ) ).thenReturn( true );
-    when( requestParams.getParameter( "userSetVar" ) ).thenReturn( "/user/value" );
-
-    Map<String, IParameterProvider> paramProviders = new HashMap<>();
-    paramProviders.put( "path", pathParams );
-    paramProviders.put( IParameterProvider.SCOPE_REQUEST, requestParams );
-    generator.setParameterProviders( paramProviders );
-
-    generator.createContent( outputStream );
-
-    verify( pdiContentProvider ).getVariables( "/path/to/file.ktr", userSetVariables );
-    assertTrue( getParameterXml( outputStream.toString(), "VariableTest" )
-      .contains( "value=\"/data/context-first\"" ) );
-  }
-
-  @Test
-  public void testParametersBean_EmptyOrNullVariableOmitsDefaultMetadata() throws Exception {
-    Map<String, String> variables = new HashMap<>();
-    variables.put( "EmptyVariable", "" );
-    variables.put( "NullVariable", null );
-
-    String output = new ParametersBean( new HashMap<String, String>(), variables, null )
-      .getParametersXmlString();
-
-    String emptyVariable = getParameterXml( output, "EmptyVariable" );
-    assertTrue( emptyVariable.contains( "value=\"\"" ) );
-    assertFalse( emptyVariable.contains( "name=\"default-value\"" ) );
-
-    String nullVariable = getParameterXml( output, "NullVariable" );
-    assertTrue( nullVariable.contains( "value=\"\"" ) );
-    assertFalse( nullVariable.contains( "name=\"default-value\"" ) );
-  }
-
-  @Test
-  public void testParametersBean_EmptyVariableOverrideShowsRuntimeDefault() throws Exception {
-    Map<String, String> variables = Map.of( "VariableTest", "/data/current" );
-    Map<String, String> requestValues = Map.of( "VariableTest", "" );
-
-    String output = new ParametersBean( new HashMap<String, String>(), variables, requestValues )
-      .getParametersXmlString();
-
-    String variable = getParameterXml( output, "VariableTest" );
-    assertTrue( variable.contains( "value=\"\"" ) );
-    assertTrue( variable.contains( "name=\"default-value\"" ) );
-    assertTrue( variable.contains( "value=\"/data/current\"" ) );
+    verify( pdiContentProvider ).getVariables( "/path/to/file.ktr" );
   }
 
   @Test
@@ -281,7 +157,7 @@ public class ParameterContentGeneratorTest {
     variables.put( "param1", "duplicate" ); // This should be filtered out
 
     when( pdiContentProvider.getUserParameters( fileObject ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( fileObject ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( fileObject ) ).thenReturn( variables );
 
     // Mock empty request parameters
     when( requestParams.getParameterNames() ).thenReturn( new java.util.ArrayList<String>().iterator() );
@@ -309,7 +185,7 @@ public class ParameterContentGeneratorTest {
     assertFalse( output.contains( "duplicate" ) ); // Variable with same name as param should be filtered
 
     verify( pdiContentProvider ).getUserParameters( fileObject );
-    verify( pdiContentProvider ).getVariables( eq( fileObject ), anyMap() );
+    verify( pdiContentProvider ).getVariables( fileObject );
   }
 
   @Test
@@ -328,7 +204,7 @@ public class ParameterContentGeneratorTest {
     variables.put( "var1", "varValue1" );
 
     when( pdiContentProvider.getUserParameters( "/home/admin/file.ktr" ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( "/home/admin/file.ktr" ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( "/home/admin/file.ktr" ) ).thenReturn( variables );
 
     // Mock empty request parameters
     when( requestParams.getParameterNames() ).thenReturn( new java.util.ArrayList<String>().iterator() );
@@ -419,7 +295,7 @@ public class ParameterContentGeneratorTest {
     Map<String, String> userParams = new HashMap<>();
     Map<String, String> variables = new HashMap<>();
     when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( "/path/to/file.ktr" ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( "/path/to/file.ktr" ) ).thenReturn( variables );
 
     // Mock request parameters with string values
     Iterator<String> paramNames = new java.util.ArrayList<String>(
@@ -456,7 +332,7 @@ public class ParameterContentGeneratorTest {
     Map<String, String> userParams = new HashMap<>();
     Map<String, String> variables = new HashMap<>();
     when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( "/path/to/file.ktr" ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( "/path/to/file.ktr" ) ).thenReturn( variables );
 
     // Mock request parameters with string array values (simulating scheduled jobs)
     Iterator<String> paramNames = new java.util.ArrayList<String>(
@@ -491,7 +367,7 @@ public class ParameterContentGeneratorTest {
     Map<String, String> userParams = new HashMap<>();
     Map<String, String> variables = new HashMap<>();
     when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( "/path/to/file.ktr" ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( "/path/to/file.ktr" ) ).thenReturn( variables );
 
     // Mock request parameters with empty string array
     Iterator<String> paramNames = new java.util.ArrayList<String>(
@@ -525,7 +401,7 @@ public class ParameterContentGeneratorTest {
     Map<String, String> userParams = new HashMap<>();
     Map<String, String> variables = new HashMap<>();
     when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( "/path/to/file.ktr" ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( "/path/to/file.ktr" ) ).thenReturn( variables );
 
     // Mock request parameters with no value
     Iterator<String> paramNames = new java.util.ArrayList<String>(
@@ -558,7 +434,7 @@ public class ParameterContentGeneratorTest {
     Map<String, String> userParams = new HashMap<>();
     Map<String, String> variables = new HashMap<>();
     when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( "/path/to/file.ktr" ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( "/path/to/file.ktr" ) ).thenReturn( variables );
 
     Map<String, IParameterProvider> paramProviders = new HashMap<>();
     paramProviders.put( "path", pathParams );
@@ -646,7 +522,7 @@ public class ParameterContentGeneratorTest {
     variables.put( "param2", "duplicateValue2" ); // Should be filtered
 
     when( pdiContentProvider.getUserParameters( "/path/to/file.ktr" ) ).thenReturn( userParams );
-    when( pdiContentProvider.getVariables( eq( "/path/to/file.ktr" ), anyMap() ) ).thenReturn( variables );
+    when( pdiContentProvider.getVariables( "/path/to/file.ktr" ) ).thenReturn( variables );
 
     // Mock empty request parameters
     when( requestParams.getParameterNames() ).thenReturn( new java.util.ArrayList<String>().iterator() );
